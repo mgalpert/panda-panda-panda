@@ -18,6 +18,8 @@ Usage:
         --output data/bambu_h2d_project_settings_template.json
     python3 tools/build_printer_template.py --studio-src BambuStudio --printer h2c \
         --output data/bambu_h2c_project_settings_template.json
+    for n in 0.2 0.6 0.8; do python3 tools/build_printer_template.py --studio-src BambuStudio --printer h2c \
+        --nozzle $n --output data/bambu_h2c_${n}_project_settings_template.json; done
 """
 
 from __future__ import annotations
@@ -108,9 +110,9 @@ def _shape_like(reference: Any, value: Any, key: str) -> Any:
     return value
 
 
-def build(studio_src: Path, printer_key: str, reference_template: Path) -> Dict[str, Any]:
-    printer = bambu_printers.get_printer(printer_key)
-    spec = TEMPLATE_SPECS[printer_key]
+def build(studio_src: Path, printer_key: str, reference_template: Path, nozzle: str = "0.4") -> Dict[str, Any]:
+    printer = bambu_printers.get_printer(printer_key, nozzle)
+    spec = template_spec(printer_key, printer.nozzle_mm)
     profiles = Profiles(studio_src)
     reference = json.loads(reference_template.read_text(encoding="utf-8"))
     reference.pop(PRESET_OVERRIDES_KEY, None)
@@ -242,10 +244,30 @@ TEMPLATE_SPECS: Dict[str, Dict[str, str]] = {
 }
 
 
+def template_spec(printer_key: str, nozzle: str) -> Dict[str, str]:
+    """Official presets a template is built from. Other nozzle sizes use Bambu Studio's "<name> <size> nozzle" presets."""
+    spec = dict(TEMPLATE_SPECS[printer_key])
+    if nozzle != bambu_printers.DEFAULT_NOZZLE_MM:
+        suffix = f" {nozzle} nozzle"
+        spec["machine"] = spec["machine"].replace(" 0.4 nozzle", suffix)
+        spec["filament"] += suffix
+        spec["base_process"] = NOZZLE_BASE_PROCESS[(printer_key, nozzle)]
+    return spec
+
+
+# Bambu Studio's default_print_profile for each extra nozzle size.
+NOZZLE_BASE_PROCESS: Dict[tuple, str] = {
+    ("h2c", "0.2"): "0.10mm Standard @BBL H2C 0.2 nozzle",
+    ("h2c", "0.6"): "0.30mm Standard @BBL H2C 0.6 nozzle",
+    ("h2c", "0.8"): "0.40mm Standard @BBL H2C 0.8 nozzle",
+}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--studio-src", required=True, help="Path to a Bambu Studio source checkout.")
     parser.add_argument("--printer", required=True, choices=sorted(TEMPLATE_SPECS))
+    parser.add_argument("--nozzle", default=bambu_printers.DEFAULT_NOZZLE_MM, help="Nozzle diameter in mm (default 0.4).")
     parser.add_argument("--output", required=True)
     parser.add_argument(
         "--reference-template",
@@ -253,7 +275,7 @@ def main() -> int:
         help="Existing template that supplies the full key set and Bambu Studio default values.",
     )
     args = parser.parse_args()
-    result = build(Path(args.studio_src), args.printer, Path(args.reference_template))
+    result = build(Path(args.studio_src), args.printer, Path(args.reference_template), args.nozzle)
     Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"output": args.output, "keys": len(result), "presets": sorted(result[PRESET_OVERRIDES_KEY])}, indent=2))
     return 0

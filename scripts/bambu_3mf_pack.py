@@ -567,6 +567,8 @@ def audit_3mf(
                     f"Plate was packed for {detected.name} (printer_model={project_model!r}) but audited as {profile.name}; "
                     f"repack with --printer {profile.key}."
                 )
+            elif detected is not None:
+                profile = detected  # same printer: keep the nozzle size the plate was packed for
         else:
             detected = bambu_printers.printer_from_project(proj)
             if detected is None and project_model:
@@ -575,6 +577,14 @@ def audit_3mf(
                 )
             profile = detected or bambu_printers.PRINTERS[bambu_printers.DEFAULT_PRINTER_KEY]
         tag = profile.key.upper()
+        plate_nozzle = bambu_printers.project_nozzle(proj)
+        if plate_nozzle is not None and plate_nozzle != profile.nozzle_mm:
+            errors.append(
+                f"Plate is set up for a {plate_nozzle} mm nozzle, which has no bundled {profile.name} profile "
+                f"(bundled: {', '.join(bambu_printers.nozzle_sizes(profile))} mm)."
+            )
+        if profile.nozzle_mm != bambu_printers.DEFAULT_NOZZLE_MM:
+            tag = f"{tag} {profile.nozzle_mm} mm nozzle"
 
         # 1. Preset ID validation
         preset_id = str(proj.get("print_settings_id") or "")
@@ -754,6 +764,7 @@ def audit_3mf(
         "verdict": "PROCEED" if not errors else "BLOCKED",
         "path": str(path),
         "printer": profile.key,
+        "nozzle_mm": profile.nozzle_mm,
         "preset": preset_id,
         "filaments_used": filaments_used,
         "filament_map_mode": filament_map_mode if profile.is_multi_nozzle else None,
@@ -767,6 +778,33 @@ def audit_3mf(
         "errors": errors,
         "warnings": warnings,
     }
+
+
+def _layer_limits(proj: Mapping[str, Any]) -> Tuple[float, float]:
+    """(min, max) layer height the project's nozzle can print, from Bambu Studio's min/max_layer_height."""
+    def first(key: str, default: float) -> float:
+        value = proj.get(key)
+        if isinstance(value, list):
+            value = value[0] if value else None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    return first("min_layer_height", 0.0), first("max_layer_height", 99.0)
+
+
+def _check_layer_height(proj: Mapping[str, Any], profile: bambu_printers.PrinterProfile) -> None:
+    low, high = _layer_limits(proj)
+    for key in ("layer_height", "initial_layer_print_height"):
+        try:
+            value = float(proj.get(key) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if value and not low - 1e-9 <= value <= high + 1e-9:
+            raise ValueError(
+                f"{key}={value:g}mm is outside what a {profile.nozzle_mm} mm nozzle prints ({low:g}-{high:g}mm) on {profile.label}."
+            )
 
 
 def _apply_hotend_rack(proj: Dict[str, Any], profile: bambu_printers.PrinterProfile, hotends: Any) -> Dict[str, int]:
@@ -845,12 +883,16 @@ def _resolve_pack_printer(
     manifest: Mapping[str, Any],
     template_3mf: Optional[Path],
     template_json: Optional[Path],
+    nozzle: Any = None,
 ) -> Tuple[bambu_printers.PrinterProfile, Dict[str, Any]]:
-    """Choose the printer (flag > manifest > custom template > $PANDA_PRINTER > P2S) and load its template."""
+    """Choose the printer (flag > manifest > custom template > $PANDA_PRINTER > P2S) and load its template.
+
+    The nozzle size follows the same order (--nozzle > manifest "nozzle" > $PANDA_NOZZLE > 0.4 mm).
+    """
     requested = explicit or manifest.get("printer")
     custom_template = template_3mf is not None or template_json is not None
     if requested or not custom_template:
-        profile = bambu_printers.resolve_printer(explicit, manifest.get("printer"))
+        profile = bambu_printers.resolve_printer(explicit, manifest.get("printer"), nozzle or manifest.get("nozzle"))
         proj = _load_project_settings(template_3mf, template_json, profile)
         template_printer = bambu_printers.printer_from_project(proj)
         if custom_template and template_printer is not None and template_printer.key != profile.key:
@@ -922,11 +964,12 @@ def pack_from_manifest(
     filament_nozzles: Any = None,
     ams_status: Optional[Mapping[str, Any]] = None,
     hotends: Optional[int] = None,
+    nozzle: Any = None,
 ) -> Dict[str, Any]:
     """Build a complete Bambu Studio .3mf archive from a JSON plate manifest."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     base_dir = manifest_path.parent
-    profile, proj = _resolve_pack_printer(printer, manifest, template_3mf, template_json)
+    profile, proj = _resolve_pack_printer(printer, manifest, template_3mf, template_json, nozzle)
     preset_overrides = proj.pop(bambu_printers.PRESET_OVERRIDES_KEY, None) or {}
     if ams_status is not None:
         if "ams_slots" not in ams_status:
@@ -945,7 +988,13 @@ def pack_from_manifest(
         raise ValueError(f"Unsupported pack mode {resolved_mode!r}; expected art, functional, or hueforge")
     resolved_material = str(material or manifest.get("material") or "pla").strip().lower()
 
-    preset = str(manifest.get("preset") or profile.default_presets[resolved_mode])
+    default_preset = profile.default_presets.get(resolved_mode)
+    if default_preset is None and not manifest.get("preset"):
+        raise ValueError(
+            f"{resolved_mode} mode needs 0.08mm layers, below what a {profile.nozzle_mm} mm nozzle can print "
+            f"({profile.label}); use a 0.2 or 0.4 mm nozzle (--nozzle 0.4)."
+        )
+    preset = str(manifest.get("preset") or default_preset)
     preset_note: Optional[str] = None
     if preset not in profile.presets:
         # A manifest written for another supported printer still packs: use this printer's preset at that layer height.
@@ -979,16 +1028,26 @@ def pack_from_manifest(
         proj["wall_loops"] = "3"
         mode_notes.append("functional mode: gyroid 10% infill, 3 wall loops")
     elif resolved_mode == "hueforge":
+        if _layer_limits(proj)[0] > 0.08:
+            raise ValueError(
+                f"hueforge mode needs 0.08mm layers; a {profile.nozzle_mm} mm nozzle prints {_layer_limits(proj)[0]:g}mm "
+                "and up. Use a 0.2 or 0.4 mm nozzle."
+            )
         proj["layer_height"] = "0.08"
-        proj["initial_layer_print_height"] = "0.16"
+        # 0.16mm first layer, capped at what the nozzle can lay down (0.2 mm nozzle: 0.14mm).
+        proj["initial_layer_print_height"] = f"{min(0.16, _layer_limits(proj)[1]):g}"
         proj["sparse_infill_density"] = "100%"
         proj["sparse_infill_pattern"] = "alignedrectilinear"
         proj["enable_support"] = "0"
-        mode_notes.append("hueforge mode: 0.08mm layers, 0.16mm first layer, 100% alignedrectilinear, zero supports")
+        mode_notes.append(
+            f"hueforge mode: 0.08mm layers, {proj['initial_layer_print_height']}mm first layer, "
+            "100% alignedrectilinear, zero supports"
+        )
 
     explicit_overrides = dict(manifest.get("project_overrides") or {})
     for key, val in explicit_overrides.items():
         proj[key] = val if isinstance(val, (list, dict)) else str(val)
+    _check_layer_height(proj, profile)
 
     objects_spec = manifest.get("objects") or []
     if not objects_spec:
@@ -1290,6 +1349,7 @@ def pack_from_manifest(
         "verdict": "PROCEED",
         "output": str(out_path),
         "printer": profile.key,
+        "nozzle_mm": profile.nozzle_mm,
         "preset": preset,
         "filaments_used": sorted(filaments_used),
         "filament_map_mode": filament_map_mode if profile.is_multi_nozzle else None,
@@ -1338,6 +1398,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_pack.add_argument("--template-json", default=None, help="Optional JSON template overriding the bundled printer template.")
     p_pack.add_argument("--printer", choices=printer_keys, default=None, help="Target printer (default: manifest 'printer', then $PANDA_PRINTER, then p2s).")
     p_pack.add_argument(
+        "--nozzle",
+        default=None,
+        help="Nozzle diameter in mm (default: manifest 'nozzle', then $PANDA_NOZZLE, then 0.4). The H2C also has "
+        "0.2, 0.6 and 0.8 mm profiles; hueforge mode needs 0.2 or 0.4.",
+    )
+    p_pack.add_argument(
         "--hotends",
         type=int,
         default=None,
@@ -1383,6 +1449,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 filament_nozzles=args.filament_nozzles,
                 ams_status=_load_ams_status(args.ams_status),
                 hotends=args.hotends,
+                nozzle=args.nozzle,
             )
             print(json.dumps(res, indent=2))
             return 0

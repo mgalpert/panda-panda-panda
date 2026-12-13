@@ -244,3 +244,116 @@ def test_h2c_pack_declares_the_vortek_rack(tmp_path: Path) -> None:
         bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "x.3mf", printer="h2c", hotends=7)
     with pytest.raises(ValueError, match="has fixed hotends"):
         bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "y.3mf", printer="h2d", hotends=2)
+
+
+# --- nozzle sizes ---
+
+
+def test_h2c_nozzle_size_profiles() -> None:
+    assert bambu_printers.nozzle_sizes(bambu_printers.get_printer("h2c")) == ["0.2", "0.4", "0.6", "0.8"]
+    assert bambu_printers.nozzle_sizes(bambu_printers.get_printer("p2s")) == ["0.4"]
+    h2c6 = bambu_printers.get_printer("h2c", "0.6mm")
+    assert h2c6.key == "h2c" and h2c6.nozzle_mm == "0.6" and h2c6.label == "Bambu Lab H2C (0.6 mm nozzle)"
+    assert h2c6.bed_mm == bambu_printers.get_printer("h2c").bed_mm and h2c6.nozzles == bambu_printers.get_printer("h2c").nozzles
+    assert h2c6.default_presets["hueforge"] is None
+    assert bambu_printers.get_printer("h2c", "0.4") is bambu_printers.PRINTERS["h2c"]
+    with pytest.raises(ValueError, match=r"No 0.6 mm nozzle profile for Bambu Lab H2D; bundled sizes: 0.4 mm"):
+        bambu_printers.get_printer("h2d", 0.6)
+    with pytest.raises(ValueError, match="not a number"):
+        bambu_printers.normalize_nozzle("big")
+
+    # Presets translate across nozzle sizes by layer height when that height exists.
+    assert bambu_printers.translate_preset("0.24mm Standard @BBL P2S", h2c6) == "0.24mm Balanced Quality @BBL H2C 0.6 nozzle"
+    assert bambu_printers.translate_preset("0.08mm High Quality @BBL H2C", h2c6) is None
+    assert bambu_printers.translate_preset("0.08mm High Quality @BBL H2C 0.2 nozzle", bambu_printers.get_printer("h2c")) == (
+        "0.08mm High Quality @BBL H2C"
+    )
+
+    # A project says which nozzle it was built for.
+    assert bambu_printers.printer_from_project({"printer_model": "Bambu Lab H2C", "nozzle_diameter": ["0.8", "0.8"]}).nozzle_mm == "0.8"
+    assert bambu_printers.printer_from_project({"printer_settings_id": "Bambu Lab H2C 0.2 nozzle"}).nozzle_mm == "0.2"
+    assert bambu_printers.printer_from_project({"printer_model": "Bambu Lab P2S", "nozzle_diameter": ["0.6"]}).nozzle_mm == "0.4"
+
+
+def test_panda_nozzle_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(bambu_printers.NOZZLE_ENV_VAR, "0.8")
+    assert bambu_printers.resolve_printer("h2c").nozzle_mm == "0.8"
+    assert bambu_printers.resolve_printer("h2c", nozzle="0.2").nozzle_mm == "0.2"  # flag beats env
+
+
+@pytest.mark.parametrize(
+    "size,line_width,low,high,base",
+    [
+        ("0.2", "0.22", "0.04", "0.14", "0.10mm Standard @BBL H2C 0.2 nozzle"),
+        ("0.6", "0.62", "0.12", "0.42", "0.30mm Standard @BBL H2C 0.6 nozzle"),
+        ("0.8", "0.82", "0.16", "0.56", "0.40mm Standard @BBL H2C 0.8 nozzle"),
+    ],
+)
+def test_h2c_nozzle_templates_come_from_the_matching_presets(size: str, line_width: str, low: str, high: str, base: str) -> None:
+    profile = bambu_printers.get_printer("h2c", size)
+    tpl = json.loads(bambu_printers.template_path(profile).read_text(encoding="utf-8"))
+    assert set(tpl) == set(_template())
+    assert tpl["printer_settings_id"] == f"Bambu Lab H2C {size} nozzle"
+    assert tpl["nozzle_diameter"] == tpl["extruder_nozzle_diameter"] == [size, size]
+    assert tpl["filament_settings_id"] == [f"Bambu PLA Basic @BBL H2C {size} nozzle"] * 8
+    assert tpl["line_width"] == line_width and tpl["min_layer_height"][0] == low and tpl["max_layer_height"][0] == high
+    assert tpl["print_settings_id"] == base
+    assert set(tpl[bambu_printers.PRESET_OVERRIDES_KEY]) == profile.presets - {base}
+    assert tpl["extruder_nozzle_slot"] == ["0", "1"]
+
+
+def test_h2c_pack_and_audit_other_nozzle_sizes(tmp_path: Path) -> None:
+    out = tmp_path / "n6.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 5]), out, printer="h2c", nozzle="0.6", filament_nozzles="1:R,5:L")
+    assert res["nozzle_mm"] == "0.6" and res["preset"] == "0.24mm Balanced Quality @BBL H2C 0.6 nozzle"
+    proj = _project(out)
+    assert proj["printer_settings_id"] == "Bambu Lab H2C 0.6 nozzle" and proj["layer_height"] == "0.24"
+    audit = bambu_3mf_pack.audit_3mf(out)
+    assert audit["verdict"] == "PROCEED", audit["errors"]
+    assert audit["nozzle_mm"] == "0.6"
+    assert bambu_3mf_pack.audit_3mf(out, printer="h2c")["verdict"] == "PROCEED"  # --printer keeps the plate's nozzle
+
+    # Manifest key, functional default, hotend rack at the plate's diameter.
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1], nozzle="0.8"), tmp_path / "n8.3mf", printer="h2c", mode="functional", hotends=2)
+    assert res["preset"] == "0.40mm Standard @BBL H2C 0.8 nozzle"
+    assert _project(tmp_path / "n8.3mf")["extruder_nozzle_diameter"] == ["0.8", "0.8", "0.8"]
+
+    # HueForge works on 0.2 (first layer capped at 0.14mm) and is refused on 0.6 / 0.8.
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "hf2.3mf", printer="h2c", nozzle="0.2", mode="hueforge")
+    proj = _project(tmp_path / "hf2.3mf")
+    assert res["preset"] == "0.08mm High Quality @BBL H2C 0.2 nozzle"
+    assert (proj["layer_height"], proj["initial_layer_print_height"]) == ("0.08", "0.14")
+    for size in ("0.6", "0.8"):
+        with pytest.raises(ValueError, match="needs 0.08mm layers"):
+            bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "x.3mf", printer="h2c", nozzle=size, mode="hueforge")
+
+    # Layer heights outside the nozzle's range are refused.
+    with pytest.raises(ValueError, match=r"layer_height=0.3mm is outside what a 0.2 mm nozzle prints \(0.04-0.14mm\)"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1], layer_height="0.3"), tmp_path / "y.3mf", printer="h2c", nozzle="0.2")
+    # A 0.4 preset in the manifest maps to the 0.8 preset at that height, or is refused when there is none.
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1], preset="0.24mm Standard @BBL H2C"), tmp_path / "t.3mf", printer="h2c", nozzle="0.8")
+    assert res["preset"] == "0.24mm Balanced Quality @BBL H2C 0.8 nozzle"
+    with pytest.raises(ValueError, match="Unsupported preset"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1], preset="0.12mm High Quality @BBL H2C"), tmp_path / "u.3mf", printer="h2c", nozzle="0.8")
+    with pytest.raises(ValueError, match="No 0.6 mm nozzle profile for Bambu Lab P2S"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "v.3mf", nozzle="0.6")
+
+
+def test_audit_flags_a_nozzle_size_without_a_profile(tmp_path: Path) -> None:
+    out = tmp_path / "p.3mf"
+    bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1], project_overrides={"nozzle_diameter": ["0.6"]}), out)
+    audit = bambu_3mf_pack.audit_3mf(out)
+    assert audit["verdict"] == "BLOCKED"
+    assert any("set up for a 0.6 mm nozzle, which has no bundled Bambu Lab P2S profile" in e for e in audit["errors"])
+
+
+def test_cad_preview_min_wall_follows_the_plate_nozzle(tmp_path: Path) -> None:
+    plate = tmp_path / "n8.3mf"
+    bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), plate, printer="h2c", nozzle="0.8")
+    res = bambu_cad_preview.inspect_cad(plate, render_png=False, receipt_path=tmp_path / "r.json", profile="simple-block")
+    assert res["nozzle_mm"] == 0.8 and res["printer"] == "h2c"
+    stl = res  # STL input keeps the 0.4 mm default
+    from test_h2d_printer import _box_stl
+
+    res = bambu_cad_preview.inspect_cad(_box_stl(tmp_path / "b.stl", 20, 20, 5), render_png=False, receipt_path=tmp_path / "s.json", profile="simple-block")
+    assert res["nozzle_mm"] == 0.4 and stl["nozzle_mm"] != res["nozzle_mm"]
