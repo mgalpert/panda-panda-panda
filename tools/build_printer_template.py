@@ -16,6 +16,8 @@ Usage:
     git clone --depth 1 --branch v02.09.02.62 https://github.com/bambulab/BambuStudio
     python3 tools/build_printer_template.py --studio-src BambuStudio --printer h2d \
         --output data/bambu_h2d_project_settings_template.json
+    python3 tools/build_printer_template.py --studio-src BambuStudio --printer h2c \
+        --output data/bambu_h2c_project_settings_template.json
 """
 
 from __future__ import annotations
@@ -224,6 +226,13 @@ TEMPLATE_SPECS: Dict[str, Dict[str, str]] = {
         "machine": "Bambu Lab H2D 0.4 nozzle",
         "base_process": "0.20mm Standard @BBL H2D",
         "filament": "Bambu PLA Basic @BBL H2D",
+        "bed_type": "Textured PEI Plate",
+        "wipe_tower_y": "249.128",
+    },
+    "h2c": {
+        "machine": "Bambu Lab H2C 0.4 nozzle",
+        "base_process": "0.20mm Standard @BBL H2C",
+        "filament": "Bambu PLA Basic @BBL H2C",
         "bed_type": "Textured PEI Plate",
         "wipe_tower_y": "249.128",
     },

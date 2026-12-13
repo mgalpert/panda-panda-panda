@@ -26,6 +26,8 @@ class Nozzle(NamedTuple):
     device_id: int  # extruder id the printer reports in each AMS unit's `info` bits
     x_range: Tuple[float, float]  # bed X span this nozzle can reach, in mm
     max_z: float  # printable height for this nozzle, in mm
+    hotend_slots: int = 1  # hotends this nozzle can swap between (Vortek rack on the H2C); 1 = fixed hotend
+    unprintable_materials: Tuple[str, ...] = ()  # filament types Bambu Studio refuses on this nozzle
 
 
 class PrinterProfile(NamedTuple):
@@ -71,6 +73,17 @@ _H2D_PRESETS = frozenset(
         "0.24mm Standard @BBL H2D",
     }
 )
+_H2C_PRESETS = frozenset(
+    {
+        "0.08mm High Quality @BBL H2C",
+        "0.12mm High Quality @BBL H2C",
+        "0.16mm High Quality @BBL H2C",
+        "0.16mm Standard @BBL H2C",
+        "0.20mm High Quality @BBL H2C",
+        "0.20mm Standard @BBL H2C",
+        "0.24mm Standard @BBL H2C",
+    }
+)
 
 PRINTERS: Dict[str, PrinterProfile] = {
     "p2s": PrinterProfile(
@@ -112,6 +125,36 @@ PRINTERS: Dict[str, PrinterProfile] = {
         default_center=(105.0, 160.0),
         prime_tower_defaults=(225.4, 249.128, 60.0),
     ),
+    # H2D chassis with the Vortek hotend changer on the right nozzle (up to 6 induction hotends in a rack). The
+    # rack costs 20 mm of plate, so the right nozzle reaches X 25-330. The left nozzle is a fixed hotend as on
+    # the H2D. Values from Bambu Studio's "Bambu Lab H2C 0.4 nozzle" machine preset (extruder_printable_area,
+    # extruder_printable_height, extruder_max_nozzle_count, unprintable_filament_types).
+    "h2c": PrinterProfile(
+        key="h2c",
+        name="Bambu Lab H2C",
+        model_ids=("O1C2",),
+        presets=_H2C_PRESETS,
+        default_presets={
+            "hueforge": "0.08mm High Quality @BBL H2C",
+            "art": "0.24mm Standard @BBL H2C",
+            "functional": "0.24mm Standard @BBL H2C",
+        },
+        bed_mm=(330.0, 320.0, 325.0),
+        nozzles=(
+            Nozzle(
+                extruder=1, label="left", device_id=1, x_range=(0.0, 325.0), max_z=320.0,
+                unprintable_materials=("TPU",),
+            ),
+            Nozzle(
+                extruder=2, label="right", device_id=0, x_range=(25.0, 330.0), max_z=325.0,
+                hotend_slots=6, unprintable_materials=("PPS-CF", "PPA-CF"),
+            ),
+        ),
+        template_name="bambu_h2c_project_settings_template.json",
+        max_filaments=8,
+        default_center=(99.0, 160.0),
+        prime_tower_defaults=(212.52, 249.128, 60.0),
+    ),
 }
 
 _ALIASES = {profile.name.lower(): key for key, profile in PRINTERS.items()}
@@ -123,7 +166,7 @@ SLOT_TO_PAINT_CODE.update({slot: f"{slot - 3:X}C" for slot in range(3, 17)})
 
 
 def get_printer(name: str) -> PrinterProfile:
-    """Look up a printer profile by key ('h2d'), Bambu Studio model name, or LAN model code ('O1D')."""
+    """Look up a printer profile by key ('h2d', 'h2c'), Bambu Studio model name, or LAN model code ('O1D', 'O1C2')."""
     text = str(name or "").strip().lower()
     key = text if text in PRINTERS else _ALIASES.get(text)
     if key is None:
@@ -188,6 +231,12 @@ def nozzle_for(printer: PrinterProfile, ref: Any) -> Nozzle:
             return nozzle
     choices = ", ".join(f"{n.label} ({n.extruder})" for n in printer.nozzles)
     raise ValueError(f"Unknown nozzle {ref!r} for {printer.name}; expected one of: {choices}")
+
+
+def unprintable_on(nozzle: Nozzle, material: Any) -> bool:
+    """True when Bambu Studio refuses this filament type on this nozzle ('TPU' also covers 'TPU-AMS')."""
+    text = str(material or "").strip().upper()
+    return bool(text) and any(text == m or text.startswith(m + "-") for m in nozzle.unprintable_materials)
 
 
 def nozzle_for_device_id(printer: PrinterProfile, device_id: Any) -> Optional[Nozzle]:
@@ -258,7 +307,14 @@ def describe(printer: PrinterProfile) -> Dict[str, Any]:
         "model_ids": list(printer.model_ids),
         "bed_mm": list(printer.bed_mm),
         "nozzles": [
-            {"extruder": n.extruder, "label": n.label, "x_range_mm": list(n.x_range), "max_z_mm": n.max_z}
+            {
+                "extruder": n.extruder,
+                "label": n.label,
+                "x_range_mm": list(n.x_range),
+                "max_z_mm": n.max_z,
+                "hotend_slots": n.hotend_slots,
+                "unprintable_materials": list(n.unprintable_materials),
+            }
             for n in printer.nozzles
         ],
         "all_nozzle_reach_mm": reach(printer),

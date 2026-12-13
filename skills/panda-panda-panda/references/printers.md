@@ -1,4 +1,4 @@
-# Printer Profiles: P2S and H2D
+# Printer Profiles: P2S, H2D, and H2C
 
 Every script takes the target printer from `--printer`, then the plate manifest's `"printer"` key, then `$PANDA_PRINTER`, then defaults to `p2s`. `bambu_printers.py` prints the profiles the scripts use:
 
@@ -6,15 +6,17 @@ Every script takes the target printer from `--printer`, then the plate manifest'
 python3 "$SCRIPTS_ROOT/bambu_printers.py" --printer h2d
 ```
 
-| | P2S (`p2s`) | H2D (`h2d`) |
-|---|---|---|
-| Nozzles | 1 | 2 (left = Bambu Studio extruder 1, right = extruder 2) |
-| Plate | `256 x 256 mm` | `350 x 320 mm` |
-| Reach | whole plate, `256 mm` tall | left nozzle X `0-325`, `320 mm` tall; right nozzle X `25-350`, `325 mm` tall |
-| Filament slots | 4 (one AMS) | 8 (two AMS units: A = 1-4, B = 5-8) |
-| Presets | `@BBL P2S` | `@BBL H2D` |
-| Default object position | `128, 128` | `105, 160` |
-| Template | `data/bambu_p2s_project_settings_template.json` | `data/bambu_h2d_project_settings_template.json` |
+| | P2S (`p2s`) | H2D (`h2d`) | H2C (`h2c`) |
+|---|---|---|---|
+| Nozzles | 1 | 2 (left = Bambu Studio extruder 1, right = extruder 2) | 2, same numbering; the right nozzle swaps between up to 6 Vortek hotends |
+| Plate | `256 x 256 mm` | `350 x 320 mm` | `330 x 320 mm` |
+| Reach | whole plate, `256 mm` tall | left nozzle X `0-325`, `320 mm` tall; right nozzle X `25-350`, `325 mm` tall | left nozzle X `0-325`, `320 mm` tall; right nozzle X `25-330`, `325 mm` tall |
+| Filament slots | 4 (one AMS) | 8 (two AMS units: A = 1-4, B = 5-8) | 8 (two AMS units: A = 1-4, B = 5-8) |
+| Presets | `@BBL P2S` | `@BBL H2D` | `@BBL H2C` |
+| Materials refused | none | none | TPU on the left nozzle; PPS-CF and PPA-CF on the right |
+| Default object position | `128, 128` | `105, 160` | `99, 160` |
+| LAN model code | `N7` | `O1D` | `O1C2` |
+| Template | `data/bambu_p2s_project_settings_template.json` | `data/bambu_h2d_project_settings_template.json` | `data/bambu_h2c_project_settings_template.json` |
 
 A packed `.3mf` records its printer, so `audit`, `bambu_cad_preview.py inspect`, and `bambu_slice_gate.py` read it from the file. Only `pack` and `bambu_preflight.py status` need to be told (and `status` detects it when the printer announces its model on the LAN).
 
@@ -49,6 +51,15 @@ python3 "$SCRIPTS_ROOT/bambu_3mf_pack.py" audit --input "$PACKED_3MF"
 When the printer is unreachable or a spool sits on an external holder, pin nozzles by hand instead of `--ams-status`: `--filament-nozzles "1:right,2:right,5:left"` (or `"filament_nozzles": {"1": "right", "5": "left"}` in the manifest). Every filament the plate uses must be listed.
 
 `bambu_slice_gate.py slice --check-runway` compares the nozzle each filament was sliced for against the live AMS and blocks on a mismatch or missing assignment. For standalone H2D runway checks, pass the sliced `.gcode.3mf` to `--sliced`. A `result.json` file contains gram totals but lacks the nozzle map.
+
+## H2C rules
+
+The H2C follows every H2D rule above (pin filaments with `--ams-status`, global slot numbers, per-nozzle reach, check the nozzle per row in the Send dialog), with `PANDA_PRINTER=h2c` and these differences:
+
+1. **The right nozzle reaches X `25-330`, not `25-350`.** The Vortek rack takes the last 20 mm of the H2D plate. Two-nozzle plates still stay within X `25-325`.
+2. **Presets are H2C presets.** `0.08mm High Quality` (HueForge default), `0.12mm High Quality`, `0.16mm High Quality`, `0.16mm Standard`, `0.20mm High Quality`, `0.20mm Standard`, `0.24mm Standard` (all `@BBL H2C`). P2S and H2D presets map to the H2C preset at the same layer height.
+3. **Some materials only work on one nozzle.** `pack` blocks TPU on the left nozzle and PPS-CF or PPA-CF on the right (Vortek) nozzle. It reads each slot's type from `--ams-status` (`TPU-AMS` counts as TPU), or uses `--material` when there is no live status. Fix it by loading the spool on the AMS that feeds the other nozzle.
+4. **Colors on the right nozzle swap hotends, not filament.** With enough Vortek hotends installed, each right-nozzle filament gets its own hotend, so those swaps need almost no purge. To save the most filament, put the most-swapped colors on the AMS that feeds the right nozzle. The bundled template declares one hotend per nozzle, so CLI purge and time estimates are an upper bound. Bambu Studio reads the real rack from the connected printer before sending.
 
 ## Adding a printer
 

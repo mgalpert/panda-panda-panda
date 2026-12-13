@@ -769,6 +769,38 @@ def audit_3mf(
     }
 
 
+def _check_nozzle_materials(
+    profile: bambu_printers.PrinterProfile,
+    nozzle_map: Mapping[int, int],
+    filaments_used: Sequence[int],
+    ams_status: Optional[Mapping[str, Any]],
+    material: str,
+) -> None:
+    """Refuse filament types Bambu Studio will not slice on the nozzle they are pinned to (e.g. TPU on the H2C left)."""
+    by_extruder = {n.extruder: n for n in profile.nozzles}
+    loaded = {
+        int(s["slot"]): str(s.get("type") or "")
+        for s in (ams_status or {}).get("ams_slots") or []
+        if s.get("slot") is not None
+    }
+    problems = []
+    for slot in sorted(filaments_used):
+        nozzle = by_extruder.get(nozzle_map.get(slot, 0))
+        if nozzle is None:
+            continue
+        kind = loaded.get(slot) or material
+        if bambu_printers.unprintable_on(nozzle, kind):
+            problems.append(f"filament {slot} ({kind.upper()}) on the {nozzle.label} nozzle")
+    if problems:
+        allowed = "; ".join(
+            f"{n.label} cannot print {', '.join(n.unprintable_materials)}" for n in profile.nozzles if n.unprintable_materials
+        )
+        raise ValueError(
+            f"{profile.name} cannot print " + ", ".join(problems) + f" ({allowed}). "
+            "Load the spool on an AMS that feeds the other nozzle, or pin that filament to it."
+        )
+
+
 def _load_project_settings(
     template_3mf: Optional[Path],
     template_json: Optional[Path],
@@ -1090,6 +1122,7 @@ def pack_from_manifest(
                     f"No nozzle known for filament slot(s) {missing} (from {nozzle_source}). "
                     "Load those AMS slots or list every used slot in --filament-nozzles, e.g. '1:right,2:right,5:left'."
                 )
+            _check_nozzle_materials(profile, nozzle_map, filaments_used, ams_status, resolved_material)
             spare = nozzle_map[min(filaments_used)]
             filament_map = [nozzle_map.get(slot, spare) for slot in range(1, filament_count + 1)]
             filament_map_mode = bambu_printers.FILAMENT_MAP_MODE_MANUAL

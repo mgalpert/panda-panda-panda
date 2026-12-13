@@ -18,7 +18,7 @@ Here is a real example we one-shotted using this skill: a 4-spool HueForge ("oil
   <img src="assets/boop-clicker-demo.gif" alt="One-shotted Miso Boop for Good Luck 3D-printed clicker plaque demo" width="360" />
 </p>
 
-Built on a Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle), with a printer profile for the dual-nozzle Bambu Lab H2D (see [Printer support](#printer-support)). All core scripts under `scripts/` run on Python 3.9+ stdlib with zero pip dependencies.
+Built on a Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle), with printer profiles for the dual-nozzle Bambu Lab H2D and the Vortek hotend-changing Bambu Lab H2C (see [Printer support](#printer-support)). All core scripts under `scripts/` run on Python 3.9+ stdlib with zero pip dependencies.
 
 ## How the pipeline works
 
@@ -121,7 +121,7 @@ python3 scripts/bambu_hardware.py suggest --topic cars
 
 | Dependency | Purpose | Where to get it |
 |---|---|---|
-| Bambu Lab Printer + AMS | Tested on Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle); H2D profile included (`--printer h2d`); adaptable to X1, P1, and A1 | [bambulab.com](https://bambulab.com) |
+| Bambu Lab Printer + AMS | Tested on Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle); H2D and H2C profiles included (`--printer h2d`, `--printer h2c`); adaptable to X1, P1, and A1 | [bambulab.com](https://bambulab.com) |
 | Bambu CLI (from Printing Press) | Local LAN MQTT/FTPS printer telemetry, live AMS slot colors and grams, and runway checks | [mvanhorn/printing-press-library](https://github.com/mvanhorn/printing-press-library) (`bambu` / `bambu-pp-cli`) |
 | Bambu Studio | Desktop slicer and headless CLI (`--slice 0 --export-3mf`) | [bambulab.com/en/download/studio](https://bambulab.com/en/download/studio) |
 | Python 3.9+ | Runs all core scripts (`scripts/bambu_*.py`) with zero pip dependencies | System Python or Homebrew |
@@ -206,6 +206,7 @@ The scripts default to the P2S. Pick another printer with `--printer`, a `"print
 |---|---|---|---|---|---|
 | Bambu Lab P2S | `p2s` (default) | `256 x 256 x 256 mm` | 1 | 4 | Print-tested |
 | Bambu Lab H2D | `h2d` | `350 x 320 x 325 mm` | 2 | 8 (two AMS units) | Unit-tested; not yet verified on a physical H2D |
+| Bambu Lab H2C | `h2c` | `330 x 320 x 325 mm` | 2 (right nozzle swaps between up to 6 Vortek hotends) | 8 (two AMS units) | Unit-tested; not yet verified on a physical H2C |
 
 ### Bambu Lab H2D (dual nozzle)
 
@@ -235,6 +236,17 @@ python3 scripts/bambu_3mf_pack.py audit --input out/plate.3mf
 - H2D presets (`0.08mm Extra Fine @BBL H2D` for HueForge, `0.24mm Standard @BBL H2D` otherwise) are applied with their official speeds. Manifests that name a P2S preset are mapped to the H2D preset at the same layer height.
 
 The H2D project template (`data/bambu_h2d_project_settings_template.json`) is generated from Bambu Studio's official H2D machine, process, and filament presets by `tools/build_printer_template.py`.
+
+### Bambu Lab H2C (dual nozzle + Vortek hotend changer)
+
+The H2C is an H2D chassis whose right nozzle swaps between up to six induction-heated Vortek hotends. Everything in the H2D section applies (`export PANDA_PRINTER=h2c`, the printer also announces itself as `O1C2` on the LAN), with these differences:
+
+- The hotend rack takes 20 mm of plate: `330 x 320 mm`. The right nozzle reaches X `25-330 mm` (`325 mm` tall), the left nozzle X `0-325 mm` (`320 mm` tall). Two-nozzle plates still stay within X `25-325 mm`.
+- H2C presets: `0.08mm High Quality @BBL H2C` for HueForge, `0.24mm Standard @BBL H2C` otherwise. P2S and H2D presets in a manifest map to the H2C preset at the same layer height.
+- `pack` refuses filament types Bambu Studio will not slice on a nozzle: TPU on the left nozzle, PPS-CF and PPA-CF on the right (Vortek) nozzle. It reads each slot's type from `--ams-status`, or uses `--material` otherwise.
+- The template declares one hotend per nozzle, so the CLI slice's purge and time estimates are an upper bound. Bambu Studio picks up the real Vortek rack from the connected printer before sending, and filaments on the right nozzle that each get their own hotend need almost no purge.
+
+The H2C project template (`data/bambu_h2c_project_settings_template.json`) is generated the same way from the `Bambu Lab H2C 0.4 nozzle` presets in Bambu Studio `v02.09.02.62`.
 
 ## CAD inspection, fit testing, and local viewer
 
@@ -376,7 +388,8 @@ panda-panda-panda/
 ├── requirements-cad.txt                        # Optional Python 3D CAD authoring deps
 ├── data/
 │   ├── bambu_p2s_project_settings_template.json
-│   └── bambu_h2d_project_settings_template.json
+│   ├── bambu_h2d_project_settings_template.json
+│   └── bambu_h2c_project_settings_template.json
 ├── scripts/                                    # Pure Python 3.9+ stdlib (zero pip deps)
 │   ├── bambu_preflight.py                      # doctor, live AMS status + missed-RFID decoding, runway
 │   ├── bambu_3mf_pack.py                       # .3mf packager (auto-brim, modes, pause-z), paint remapper, auditor
@@ -387,7 +400,7 @@ panda-panda-panda/
 │   ├── bambu_viewer.py                         # offline localhost WebGL2 3D viewer (AMS colors, cut slider, finding pins)
 │   ├── bambu_guide.py                          # post-print animated GIF & inline HTML assembly/disconnect guide generator
 │   ├── bambu_hardware.py                       # maker hardware catalog, local drawer inventory, CAD pocket specs, build suggester
-│   └── bambu_printers.py                       # printer profiles (P2S, H2D): plate, nozzle reach, presets, templates
+│   └── bambu_printers.py                       # printer profiles (P2S, H2D, H2C): plate, nozzle reach, presets, templates
 ├── tools/
 │   └── build_printer_template.py               # maintainer tool: regenerate a printer template from Bambu Studio presets
 ├── cad_lib/                                    # Optional composable manifold3d CAD primitives (requirements-cad.txt)
@@ -413,6 +426,7 @@ panda-panda-panda/
     ├── test_bambu_hardware.py
     ├── test_bambu_tools.py
     ├── test_cad_lib.py
+    ├── test_h2c_printer.py
     ├── test_h2d_printer.py
     └── test_repo_hygiene.py
 ```
