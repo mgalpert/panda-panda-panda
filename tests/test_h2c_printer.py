@@ -357,3 +357,118 @@ def test_cad_preview_min_wall_follows_the_plate_nozzle(tmp_path: Path) -> None:
 
     res = bambu_cad_preview.inspect_cad(_box_stl(tmp_path / "b.stl", 20, 20, 5), render_png=False, receipt_path=tmp_path / "s.json", profile="simple-block")
     assert res["nozzle_mm"] == 0.4 and stl["nozzle_mm"] != res["nozzle_mm"]
+
+
+# --- several AMS units: the H2C Ultimate combo layout (2 x AMS 2 Pro on the right nozzle, 1 x AMS HT on the left) ---
+
+
+def _ultimate_raw_status() -> Dict[str, Any]:
+    """AMS A + B (AMS 2 Pro, type 3) bound to the right nozzle (device extruder 0); AMS HT (type 4) on the left."""
+    from test_h2d_printer import _tray
+
+    colors = ["FFFFFFFF", "101010FF", "C12E1FFF", "0A2989FF", "FEC600FF", "28A55AFF", "F08228FF", "8C46C8FF"]
+    units = [
+        {"id": "0", "info": "2003", "tray": [_tray(i, color=colors[i]) for i in range(4)]},
+        {"id": "1", "info": "2003", "tray": [_tray(i, color=colors[4 + i]) for i in range(4)]},
+        {"id": "128", "info": "2104", "tray": [dict(_tray(0, color="00FF00FF"), tray_type="PETG")]},
+    ]
+    return {
+        "state": "IDLE",
+        "print_error": 0,
+        "printer": {"name": "Workshop", "model": "O1C2", "host": "printer.local"},
+        "job": {},
+        "temperatures": {},
+        "ams": {"ams": {"ams": units, "tray_exist_bits": "100ff", "tray_is_bbl_bits": "100ff"}},
+    }
+
+
+def test_h2c_two_ams_pro_and_one_ams_ht(tmp_path: Path) -> None:
+    status = bambu_preflight.normalize_printer_status(_ultimate_raw_status())
+    slots = {s["slot"]: s for s in status["ams_slots"]}
+    assert sorted(slots) == list(range(1, 10))
+    assert [slots[i]["label"] for i in (1, 4, 5, 8, 9)] == ["A1", "A4", "B1", "B4", "HT-A"]
+    assert {slots[i]["nozzle"] for i in range(1, 9)} == {"right"} and slots[9]["nozzle"] == "left"
+    assert slots[9]["type"] == "PETG"
+
+    # Eight colors on the Vortek side plus the AMS HT on the left: the 8-filament template grows to 9.
+    out = tmp_path / "ultimate.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(
+        _manifest(tmp_path, list(range(1, 10)), size=(20.0, 12.0, 4.0)), out, printer="h2c", ams_status=status, hotends=6
+    )
+    assert res["filament_nozzles"] == {**{str(i): "right" for i in range(1, 9)}, "9": "left"}
+    assert any("template grown to 9 filaments" in n for n in res["notes"])
+    proj = _project(out)
+    assert len(proj["filament_colour"]) == 9 and proj["filament_colour"][8] == "#00FF00"  # live AMS HT color
+    assert proj["filament_map"] == ["2"] * 8 + ["1"]
+    assert proj["extruder_ams_count"] == ["1#1|4#0", "1#0|4#2"]  # left: one AMS HT; right: two four-slot units
+    assert len(proj["flush_volumes_matrix"]) == 2 * 9 * 9
+    variants = len(proj["filament_extruder_variant"]) // 9
+    assert proj["filament_self_index"] == [str(i + 1) for i in range(9) for _ in range(variants)]
+    template = _template()
+    for key in bambu_3mf_pack.PER_FILAMENT_KEYS:
+        if isinstance(template.get(key), list) and len(template[key]) > 1:
+            fixed = bambu_3mf_pack.PER_FILAMENT_EXTRA_ENTRIES.get(key, 0)
+            assert (len(proj[key]) - fixed) * 8 == (len(template[key]) - fixed) * 9, key
+    plate = _plate_meta(out)
+    assert plate["filament_maps"] == "2 2 2 2 2 2 2 2 1"
+    audit = bambu_3mf_pack.audit_3mf(out)
+    assert audit["verdict"] == "PROCEED", audit["errors"]
+    assert audit["filaments_used"] == list(range(1, 10))
+
+
+def test_filament_slots_up_to_the_printer_ams_limit(tmp_path: Path) -> None:
+    h2c, p2s = bambu_printers.get_printer("h2c"), bambu_printers.get_printer("p2s")
+    assert (h2c.max_filaments, p2s.max_filaments) == (24, 20)  # 4 AMS 2 Pro + 8 / 4 AMS HT
+    proj = _template()
+    added = bambu_3mf_pack.grow_filaments(proj, h2c, 24)
+    assert added == list(range(9, 25)) and len(proj["filament_colour"]) == 24
+    assert len(set(c.upper() for c in proj["filament_colour"])) == 24  # every new slot gets its own default color
+    with pytest.raises(ValueError, match="past what Bambu Lab H2C can feed"):
+        bambu_3mf_pack.grow_filaments(_template(), h2c, 25)
+    assert bambu_3mf_pack.grow_filaments(_template(), h2c, 8) == []
+
+    # A P2S plate with a third AMS: the one-value P2S settings stay shared.
+    out = tmp_path / "p2s.3mf"
+    bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 12]), out)
+    proj = _project(out)
+    assert len(proj["filament_colour"]) == 12 and bambu_3mf_pack.audit_3mf(out)["verdict"] == "PROCEED"
+
+
+def test_paint_codes_past_sixteen_filaments() -> None:
+    codes = bambu_printers.SLOT_TO_PAINT_CODE
+    assert [codes[s] for s in (1, 2, 3, 16, 17, 18, 24, 32)] == ["4", "8", "0C", "DC", "EC", "0FC", "6FC", "EFC"]
+    assert len(set(codes.values())) == len(codes) == bambu_printers.MAX_PROJECT_FILAMENTS
+    assert bambu_3mf_pack.parse_slot_remap("1:18,18:1") == {"4": "0FC", "0FC": "4"}
+
+
+def test_prime_tower_grows_with_filaments_and_stays_on_the_plate(tmp_path: Path) -> None:
+    side = bambu_3mf_pack.prime_tower_side_mm
+    # Measured with the Bambu Studio 2.9.2.62 CLI (brim included): the estimate never comes in under these.
+    measured = [(2, 0.24, 25.9), (4, 0.24, 37.3), (8, 0.24, 51.2), (12, 0.24, 61.8), (4, 0.08, 53.1), (4, 0.16, 41.6),
+                (8, 0.12, 64.2), (12, 0.24, 64.4), (24, 0.24, 77.4), (9, 0.24, 55.4)]
+    for filaments, layer, real in measured:
+        assert real <= side(filaments, layer) <= real * 1.3, (filaments, layer)
+
+    # Twelve filaments on a P2S: the default back-right tower would run off the plate, so pack moves it.
+    from test_h2d_printer import _box_stl
+
+    _box_stl(tmp_path / "part.stl", 12.0, 8.0, 3.0)
+    objects = [
+        {"name": f"p{s}", "transform": f"1 0 0 0 1 0 0 0 1 {40 + (i % 6) * 22} {40 + (i // 6) * 18} 0",
+         "parts": [{"name": f"p{s}", "source": "part.stl", "extruder": s}]}
+        for i, s in enumerate(range(1, 13))
+    ]
+    manifest = tmp_path / "m.json"
+    manifest.write_text(json.dumps({"objects": objects}))
+    res = bambu_3mf_pack.pack_from_manifest(manifest, tmp_path / "p.3mf")
+    assert any("prime tower for 12 filaments" in n for n in res["notes"])
+    audit = bambu_3mf_pack.audit_3mf(tmp_path / "p.3mf")
+    assert audit["verdict"] == "PROCEED", audit["errors"]
+    assert audit["prime_tower_bbox"]["y_max"] <= 256.0 and audit["prime_tower_bbox"]["x_max"] <= 256.0
+
+    # A two-color plate keeps the template's tower position.
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 2]), tmp_path / "two.3mf")
+    assert not any("prime tower" in n for n in res["notes"])
+    assert _project(tmp_path / "two.3mf")["wipe_tower_y"] == json.loads(
+        (REPO_ROOT / "data" / "bambu_p2s_project_settings_template.json").read_text(encoding="utf-8")
+    )["wipe_tower_y"]

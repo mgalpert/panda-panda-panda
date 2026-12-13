@@ -28,7 +28,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -110,7 +110,9 @@ def _shape_like(reference: Any, value: Any, key: str) -> Any:
     return value
 
 
-def build(studio_src: Path, printer_key: str, reference_template: Path, nozzle: str = "0.4") -> Dict[str, Any]:
+def build(
+    studio_src: Path, printer_key: str, reference_template: Path, nozzle: str = "0.4", n_fil: Optional[int] = None
+) -> Dict[str, Any]:
     printer = bambu_printers.get_printer(printer_key, nozzle)
     spec = template_spec(printer_key, printer.nozzle_mm)
     profiles = Profiles(studio_src)
@@ -120,7 +122,7 @@ def build(studio_src: Path, printer_key: str, reference_template: Path, nozzle: 
     machine = profiles.resolve("machine", spec["machine"])
     process = profiles.resolve("process", spec["base_process"])
     filament = profiles.resolve("filament", spec["filament"])
-    n_fil = printer.max_filaments
+    n_fil = n_fil or printer.template_filaments
     n_ext = len(machine["nozzle_diameter"])
     n_fil_variants = len(filament.get("filament_extruder_variant") or [""])
 
@@ -143,7 +145,7 @@ def build(studio_src: Path, printer_key: str, reference_template: Path, nozzle: 
         if key in reference and key not in filament and reference[key]:
             out[key] = [reference[key][0]] * n_fil
 
-    colors = (list(reference["filament_colour"]) + list(EXTRA_FILAMENT_COLORS))[:n_fil]
+    colors = (list(reference["filament_colour"]) + list(EXTRA_FILAMENT_COLORS) + list(bambu_3mf_pack.EXTRA_SLOT_COLORS))[:n_fil]
     if len(colors) != n_fil:
         raise ValueError(f"need {n_fil} default filament colors, have {len(colors)}")
     nozzle_volumes = bambu_3mf_pack.project_nozzle_volumes(out, printer)
@@ -244,6 +246,27 @@ TEMPLATE_SPECS: Dict[str, Dict[str, str]] = {
 }
 
 
+def check_filament_layout(studio_src: Path, printer_key: str, reference_template: Path, nozzle: str, built: Dict[str, Any]) -> None:
+    """Fail when the keys that grow per filament differ from bambu_3mf_pack.PER_FILAMENT_KEYS.
+
+    `pack` grows templates to the AMS slots a plate uses by copying filament 1's block of every key in that list.
+    Building once more with one extra filament shows which keys Bambu Studio lays out per filament.
+    """
+    count = len(built["filament_colour"])
+    bigger = build(studio_src, printer_key, reference_template, nozzle, n_fil=count + 1)
+    special = {"filament_colour", "filament_self_index", "filament_dev_value_count", "flush_volumes_matrix"}
+    grows = {
+        k for k, v in built.items()
+        if isinstance(v, list) and len(bigger.get(k) or []) != len(v) and k not in special
+    }
+    missing, stale = grows - bambu_3mf_pack.PER_FILAMENT_KEYS, bambu_3mf_pack.PER_FILAMENT_KEYS - grows
+    if missing or stale:
+        raise SystemExit(
+            "Per-filament keys changed; update PER_FILAMENT_KEYS in scripts/bambu_3mf_pack.py.\n"
+            f"  new per-filament keys: {sorted(missing)}\n  no longer per filament: {sorted(stale)}"
+        )
+
+
 def template_spec(printer_key: str, nozzle: str) -> Dict[str, str]:
     """Official presets a template is built from. Other nozzle sizes use Bambu Studio's "<name> <size> nozzle" presets."""
     spec = dict(TEMPLATE_SPECS[printer_key])
@@ -276,6 +299,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     result = build(Path(args.studio_src), args.printer, Path(args.reference_template), args.nozzle)
+    check_filament_layout(Path(args.studio_src), args.printer, Path(args.reference_template), args.nozzle, result)
     Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"output": args.output, "keys": len(result), "presets": sorted(result[PRESET_OVERRIDES_KEY])}, indent=2))
     return 0

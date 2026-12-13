@@ -42,10 +42,17 @@ class PrinterProfile(NamedTuple):
     bed_mm: Tuple[float, float, float]  # full plate X, Y and tallest Z
     nozzles: Tuple[Nozzle, ...]
     template_name: str  # file under data/
-    max_filaments: int  # filament count of the bundled template
+    template_filaments: int  # filament count of the bundled template; pack grows it to the slots a plate uses
     default_center: Tuple[float, float]  # default XY for a packed object
     prime_tower_defaults: Tuple[float, float, float]  # x, y, width fallback for the audit
     nozzle_mm: str = DEFAULT_NOZZLE_MM  # nozzle diameter the presets and template are for
+    max_ams: int = 4  # four-slot AMS / AMS 2 Pro units the printer accepts
+    max_ams_ht: int = 4  # single-slot AMS HT units the printer accepts
+
+    @property
+    def max_filaments(self) -> int:
+        """AMS slots the printer can feed: four per AMS 2 Pro plus one per AMS HT (P2S 20, H2D/H2C 24)."""
+        return 4 * self.max_ams + self.max_ams_ht
 
     @property
     def is_multi_nozzle(self) -> bool:
@@ -108,7 +115,7 @@ PRINTERS: Dict[str, PrinterProfile] = {
         bed_mm=(256.0, 256.0, 256.0),
         nozzles=(Nozzle(extruder=1, label="main", device_id=0, x_range=(0.0, 256.0), max_z=256.0),),
         template_name="bambu_p2s_project_settings_template.json",
-        max_filaments=4,
+        template_filaments=4,
         default_center=(128.0, 128.0),
         prime_tower_defaults=(164.864, 206.362, 35.0),
     ),
@@ -130,7 +137,8 @@ PRINTERS: Dict[str, PrinterProfile] = {
             Nozzle(extruder=2, label="right", device_id=0, x_range=(25.0, 350.0), max_z=325.0),
         ),
         template_name="bambu_h2d_project_settings_template.json",
-        max_filaments=8,
+        template_filaments=8,
+        max_ams_ht=8,
         default_center=(105.0, 160.0),
         prime_tower_defaults=(225.4, 249.128, 60.0),
     ),
@@ -160,7 +168,8 @@ PRINTERS: Dict[str, PrinterProfile] = {
             ),
         ),
         template_name="bambu_h2c_project_settings_template.json",
-        max_filaments=8,
+        template_filaments=8,
+        max_ams_ht=8,
         default_center=(99.0, 160.0),
         prime_tower_defaults=(212.52, 249.128, 60.0),
     ),
@@ -231,9 +240,25 @@ NOZZLE_VARIANTS: Dict[str, Dict[str, NozzleVariant]] = {
 _ALIASES = {profile.name.lower(): key for key, profile in PRINTERS.items()}
 _ALIASES.update({model.lower(): key for key, profile in PRINTERS.items() for model in profile.model_ids})
 
-# Bambu Studio paint_color codes for filament slots 1-16.
-SLOT_TO_PAINT_CODE: Dict[int, str] = {1: "4", 2: "8"}
-SLOT_TO_PAINT_CODE.update({slot: f"{slot - 3:X}C" for slot in range(3, 17)})
+# Bambu Studio caps a project at 32 physical filaments (MAX_PHYSICAL_FILAMENT_COUNT in libslic3r/Model.hpp).
+MAX_PROJECT_FILAMENTS = 32
+
+
+def paint_code(slot: int) -> str:
+    """Bambu Studio's paint_color code for a whole triangle painted with this filament (TriangleSelector::serialize).
+
+    Slots 1-2 fit the 2-bit state ("4", "8"). From slot 3 the state is a "C" nibble followed by (slot - 3) in nibbles,
+    a run of "F" for every 15: slot 3 -> "0C", 16 -> "DC", 17 -> "EC", 18 -> "0FC". The string is written last nibble first.
+    """
+    if slot < 1:
+        raise ValueError(f"Filament slot {slot} is below 1")
+    if slot < 3:
+        return "4" if slot == 1 else "8"
+    rest = slot - 3
+    return f"{rest % 15:X}" + "F" * (rest // 15) + "C"
+
+
+SLOT_TO_PAINT_CODE: Dict[int, str] = {slot: paint_code(slot) for slot in range(1, MAX_PROJECT_FILAMENTS + 1)}
 
 
 def normalize_nozzle(value: Any) -> str:
@@ -476,6 +501,8 @@ def describe(printer: PrinterProfile) -> Dict[str, Any]:
         "presets": sorted(printer.presets),
         "default_presets": dict(printer.default_presets),
         "max_filaments": printer.max_filaments,
+        "max_ams_units": {"ams_2_pro": printer.max_ams, "ams_ht": printer.max_ams_ht},
+        "template_filaments": printer.template_filaments,
         "default_center": list(printer.default_center),
         "template": str(template_path(printer)),
     }

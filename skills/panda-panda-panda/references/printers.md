@@ -11,7 +11,9 @@ python3 "$SCRIPTS_ROOT/bambu_printers.py" --printer h2d
 | Nozzles | 1 | 2 (left = Bambu Studio extruder 1, right = extruder 2) | 2, same numbering; the right nozzle swaps between up to 6 Vortek hotends |
 | Plate | `256 x 256 mm` | `350 x 320 mm` | `330 x 320 mm` |
 | Reach | whole plate, `256 mm` tall | left nozzle X `0-325`, `320 mm` tall; right nozzle X `25-350`, `325 mm` tall | left nozzle X `0-325`, `320 mm` tall; right nozzle X `25-330`, `325 mm` tall |
-| Filament slots | 4 (one AMS) | 8 (two AMS units: A = 1-4, B = 5-8) | 8 (two AMS units: A = 1-4, B = 5-8) |
+| AMS slots | up to 20 (4 AMS 2 Pro + 4 AMS HT) | up to 24 (4 AMS 2 Pro + 8 AMS HT) | up to 24 (4 AMS 2 Pro + 8 AMS HT) |
+| Template filaments | 4 | 8 | 8 (pack adds rows for higher slots) |
+| Nozzle sizes | 0.4 | 0.4 | 0.2, 0.4, 0.6, 0.8 (`--nozzle`) |
 | Presets | `@BBL P2S` | `@BBL H2D` | `@BBL H2C` |
 | Materials refused | none | none | TPU on the left nozzle; PPS-CF and PPA-CF on the right |
 | Default object position | `128, 128` | `105, 160` | `99, 160` |
@@ -60,6 +62,14 @@ The H2C follows every H2D rule above (pin filaments with `--ams-status`, global 
 2. **Presets are H2C presets.** `0.08mm High Quality` (HueForge default), `0.12mm High Quality`, `0.16mm High Quality`, `0.16mm Standard`, `0.20mm High Quality`, `0.20mm Standard`, `0.24mm Standard` (all `@BBL H2C`). P2S and H2D presets map to the H2C preset at the same layer height.
 3. **Some materials only work on one nozzle.** `pack` blocks TPU on the left nozzle and PPS-CF or PPA-CF on the right (Vortek) nozzle. It reads each slot's type from `--ams-status` (`TPU-AMS` counts as TPU), or uses `--material` when there is no live status. Fix it by loading the spool on the AMS that feeds the other nozzle.
 4. **Colors on the right nozzle swap hotends, not filament.** With enough Vortek hotends installed, each right-nozzle filament gets its own hotend, so those swaps need almost no purge. Pass the number of installed Vortek hotends to `pack --hotends N` (or `"hotends": N` in the manifest) so the slice uses them; without it the plate assumes one hotend and purges on every right-nozzle swap. To save the most filament, put the most-swapped colors on the AMS that feeds the right nozzle.
+
+5. **Nozzle sizes.** `pack --nozzle 0.2|0.6|0.8` (manifest `"nozzle"`, or `$PANDA_NOZZLE`) switches to that size's presets and template; every hotend in the print must be that size, because Bambu Studio cannot mix diameters. Presets: 0.2 mm `0.08mm High Quality` (HueForge), `0.10mm Standard` (art), `0.12mm Balanced Quality` (functional); 0.6 mm `0.18mm`/`0.24mm Balanced Quality`, `0.24mm Balanced Strength`, `0.30mm Standard`; 0.8 mm `0.24mm`/`0.32mm Balanced Quality`, `0.32mm Balanced Strength`, `0.40mm Standard`. HueForge is refused on 0.6 and 0.8 (their thinnest layers are 0.12 and 0.16 mm).
+6. **2 x AMS 2 Pro + 1 x AMS HT (Ultimate combo).** Recommended wiring: both AMS 2 Pros on the right (Vortek) nozzle, the HT on the left. `status` then reports `A1-A4`, `B1-B4` (slots 1-8, right) and `HT-A` (slot 9, left). Pack with `--ams-status status.json --hotends N`; the template grows to 9 filaments and each filament is pinned to its unit's nozzle. Unit letters follow the data-cable chain, not physical position, so always read them from `status`.
+7. **Filament Track Switch is not supported yet.** A unit behind the switch reports no fixed nozzle; pin its filaments by hand with `--filament-nozzles`.
+
+## Several AMS units (all printers)
+
+Slots are global: four-slot units first in the order the printer reports them (`A` = 1-4, `B` = 5-8, `C` = 9-12, `D` = 13-16), then each single-slot AMS HT. `pack` grows the bundled template to the highest slot a plate uses (up to the printer's limit) by copying filament 1's settings, and `--ams-status` fills in the real colors and nozzles. Many filaments make Bambu Studio's prime tower bigger (about `19 mm x sqrt(filaments) x (0.24 / layer height)^(1/3)` per side, brim included); `pack` moves it back onto the plate when it would overhang, and `audit` checks parts against that footprint. Paint codes past slot 16 use Bambu Studio's longer form (`17` = `EC`, `18` = `0FC`); `--remap` accepts bare slot numbers except `8` (write `s8`).
 
 ## Adding a printer
 
