@@ -472,3 +472,61 @@ def test_prime_tower_grows_with_filaments_and_stays_on_the_plate(tmp_path: Path)
     assert _project(tmp_path / "two.3mf")["wipe_tower_y"] == json.loads(
         (REPO_ROOT / "data" / "bambu_p2s_project_settings_template.json").read_text(encoding="utf-8")
     )["wipe_tower_y"]
+
+
+def _slab_stl(path: Path, z0: float, z1: float) -> Path:
+    from test_h2d_printer import _box_stl
+
+    _box_stl(path, 100.0, 70.0, z1 - z0)
+    lines = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("vertex"):
+            x, y, z = (float(v) for v in line.split()[1:])
+            line = f"      vertex {x:.4f} {y:.4f} {z + z0:.4f}"
+        lines.append(line)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_prime_tower_follows_the_busiest_layer_not_the_filament_count(tmp_path: Path) -> None:
+    # HueForge-style: four color bands stacked in one object, so no layer prints more than one of them.
+    # Bambu Studio slices this with the P2S template's tower position (checked with the 2.9.2.62 CLI).
+    bands = [(0.0, 0.8), (0.8, 1.2), (1.2, 1.6), (1.6, 2.0)]
+    parts = [
+        {"name": f"b{i}", "source": _slab_stl(tmp_path / f"b{i}.stl", lo, hi).name, "extruder": i + 1}
+        for i, (lo, hi) in enumerate(bands)
+    ]
+    manifest = tmp_path / "hf.json"
+    manifest.write_text(json.dumps({"objects": [{"name": "tile", "extruder": 1, "parts": parts}]}))
+    res = bambu_3mf_pack.pack_from_manifest(manifest, tmp_path / "hf.3mf", mode="hueforge")
+    assert not any("prime tower" in n for n in res["notes"])
+    audit = bambu_3mf_pack.audit_3mf(tmp_path / "hf.3mf")
+    assert audit["verdict"] == "PROCEED" and audit["prime_tower_estimate"] is None
+    assert not any("Prime tower" in w for w in audit["warnings"])
+
+    # The same four colors side by side at 0.08mm put four filaments on every layer: the tower grows to ~55mm.
+    from test_h2d_printer import _box_stl
+
+    _box_stl(tmp_path / "p.stl", 10.0, 8.0, 2.0)
+    objects = [
+        {"name": f"p{s}", "transform": f"1 0 0 0 1 0 0 0 1 {40 + i * 16} 60 0",
+         "parts": [{"name": f"p{s}", "source": "p.stl", "extruder": s}]}
+        for i, s in enumerate(range(1, 5))
+    ]
+    side = tmp_path / "side.json"
+    side.write_text(json.dumps({"objects": objects}))
+    res = bambu_3mf_pack.pack_from_manifest(side, tmp_path / "side.3mf", mode="hueforge")
+    assert any("prime tower for 4 filaments on one layer" in n for n in res["notes"])
+    audit = bambu_3mf_pack.audit_3mf(tmp_path / "side.3mf")
+    assert audit["verdict"] == "PROCEED" and audit["prime_tower_estimate"]["filaments_per_layer"] == 4
+
+    # Pinned at the old spot it overhangs by less than the estimate's margin, so the audit warns but does not block
+    # (Bambu Studio sliced this plate).
+    side.write_text(json.dumps({"objects": objects, "project_overrides": {"wipe_tower_x": ["164.864"], "wipe_tower_y": ["206.362"]}}))
+    bambu_3mf_pack.pack_from_manifest(side, tmp_path / "pinned.3mf", mode="hueforge")
+    audit = bambu_3mf_pack.audit_3mf(tmp_path / "pinned.3mf")
+    assert audit["verdict"] == "PROCEED", audit["errors"]
+    assert any("may run off the 256x256 plate" in w for w in audit["warnings"])
+
+    assert bambu_3mf_pack.max_filaments_per_layer([(0, 1, frozenset({1})), (1, 2, frozenset({2})), (0, 2, frozenset({3}))]) == 2
+    assert bambu_3mf_pack.max_filaments_per_layer([]) == 0

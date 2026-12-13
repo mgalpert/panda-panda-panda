@@ -455,6 +455,73 @@ def _extract_object_bboxes_from_3mf(zf: zipfile.ZipFile) -> Tuple[List[Dict[str,
     return bboxes, unresolved
 
 
+def max_filaments_per_layer(bands: Sequence[Tuple[float, float, FrozenSet[int]]]) -> int:
+    """Most filaments printing at any one height, from (z_min, z_max, filaments) per part.
+
+    Bambu Studio sizes the prime tower by the filament changes of its busiest layer, so a HueForge stack (one
+    color band above the next) needs a far smaller tower than the same colors printed side by side.
+    """
+    heights = sorted({z for lo, hi, _ in bands for z in (lo, hi)})
+    best = 0
+    for lo_z, hi_z in zip(heights, heights[1:]):
+        mid = (lo_z + hi_z) / 2.0
+        best = max(best, len(set().union(*[f for lo, hi, f in bands if lo <= mid <= hi])))
+    if not bands:
+        return 0
+    return best or len(set().union(*[f for _, _, f in bands]))
+
+
+def _part_layer_bands(zf: zipfile.ZipFile, ms_root: Optional[ET.Element]) -> List[Tuple[float, float, FrozenSet[int]]]:
+    """(z_min, z_max, filaments) for every part on the plate, read back from a packed .3mf."""
+    if ms_root is None or "3D/3dmodel.model" not in zf.namelist():
+        return []
+    ns_core = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+    ns_prod = "{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}"
+    extruders: Dict[str, Dict[str, int]] = {}
+    for obj in ms_root.findall("object"):
+        meta = {m.attrib.get("key"): m.attrib.get("value") for m in obj.findall("metadata")}
+        default = int(meta.get("extruder") or 1)
+        parts = {}
+        for part in obj.findall("part"):
+            pmeta = {m.attrib.get("key"): m.attrib.get("value") for m in part.findall("metadata")}
+            parts[part.attrib.get("id", "")] = int(pmeta.get("extruder") or default)
+        extruders[obj.attrib.get("id", "")] = {**parts, "": default}
+    meshes: Dict[Tuple[str, str], Tuple[List[float], FrozenSet[int]]] = {}
+    for name in zf.namelist():
+        if not name.endswith(".model") or name == "3D/3dmodel.model":
+            continue
+        for obj in ET.fromstring(zf.read(name)).findall(f".//{ns_core}object"):
+            mesh = obj.find(f"{ns_core}mesh")
+            if mesh is None:
+                continue
+            pts = [(float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])) for v in mesh.iter(f"{ns_core}vertex")]
+            painted = frozenset(
+                PAINT_CODE_TO_SLOT[t.attrib["paint_color"]]
+                for t in mesh.iter(f"{ns_core}triangle")
+                if t.attrib.get("paint_color") in PAINT_CODE_TO_SLOT
+            )
+            meshes[(name, obj.attrib.get("id", ""))] = (pts, painted)
+    root = ET.fromstring(zf.read("3D/3dmodel.model"))
+    objects = {o.attrib.get("id", ""): o for o in root.findall(f".//{ns_core}resources/{ns_core}object")}
+    bands: List[Tuple[float, float, FrozenSet[int]]] = []
+    for item in root.findall(f".//{ns_core}build/{ns_core}item"):
+        oid = item.attrib.get("objectid", "")
+        item_tf = item.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")
+        comps = objects.get(oid)
+        comps = comps.find(f"{ns_core}components") if comps is not None else None
+        for comp in comps.findall(f"{ns_core}component") if comps is not None else []:
+            path = (comp.attrib.get(f"{ns_prod}path") or "").lstrip("/")
+            pid = comp.attrib.get("objectid", "")
+            pts, painted = meshes.get((path, pid), ([], frozenset()))
+            if not pts:
+                continue
+            world = _apply_affine_3x4(_apply_affine_3x4(pts, comp.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")), item_tf)
+            zs = [p[2] for p in world]
+            slots = painted or frozenset({extruders.get(oid, {}).get(pid, extruders.get(oid, {}).get("", 1))})
+            bands.append((min(zs), max(zs), slots))
+    return bands
+
+
 def prime_tower_side_mm(filaments: int, layer_height: float) -> float:
     """Estimated side of Bambu Studio 2.9's square prime tower, brim included.
 
@@ -523,7 +590,7 @@ def _fit_prime_tower(proj: Dict[str, Any], printer: bambu_printers.PrinterProfil
     proj["wipe_tower_x"] = [f"{x:.3f}"] if isinstance(proj.get("wipe_tower_x"), list) else f"{x:.3f}"
     proj["wipe_tower_y"] = [f"{y:.3f}"] if isinstance(proj.get("wipe_tower_y"), list) else f"{y:.3f}"
     side = prime_tower_side_mm(filaments, float(proj.get("layer_height") or 0.2))
-    return f"prime tower for {filaments} filaments (~{side:g}mm) moved to X {x:.1f}, Y {y:.1f} to stay on the plate"
+    return f"prime tower for {filaments} filaments on one layer (~{side:g}mm) moved to X {x:.1f}, Y {y:.1f} to stay on the plate"
 
 
 def _hex_to_unit_rgb(hex_color: str) -> Tuple[float, float, float]:
@@ -854,17 +921,37 @@ def audit_3mf(
                         f"(overlap_x={ox:.1f}mm, overlap_y={oy:.1f}mm, min_gap={min_gap_mm}mm)"
                     )
 
-        prime_tower_bbox = _extract_prime_tower_bbox(proj, profile, len(filaments_used)) if is_multicolor else _extract_prime_tower_bbox(proj, profile)
-        if prime_tower_bbox is not None:
+        # Errors use the tower footprint the audit always used; the larger tower Bambu Studio grows for several
+        # filaments on one layer comes from an estimate that errs large, so reaching into it only warns.
+        prime_tower_bbox = _extract_prime_tower_bbox(proj, profile)
+        tower_filaments = max_filaments_per_layer(_part_layer_bands(zf, ms_root)) if is_multicolor else 0
+        grown_tower = _extract_prime_tower_bbox(proj, profile, tower_filaments) if tower_filaments > 1 else None
+        if grown_tower == prime_tower_bbox:
+            grown_tower = None
+        if grown_tower is not None:
+            side = prime_tower_side_mm(tower_filaments, layer_h_val)
+            if grown_tower["x_max"] > bed_x or grown_tower["y_max"] > bed_y:
+                warnings.append(
+                    f"Prime tower for {tower_filaments} filaments on one layer (~{side:g}mm) may run off the "
+                    f"{profile.bed_label} plate (X up to {grown_tower['x_max']}, Y up to {grown_tower['y_max']}); "
+                    "repack (pack moves it) or set wipe_tower_x/y."
+                )
+        for zone, report in ((prime_tower_bbox, errors), (grown_tower, warnings)):
+            if zone is None:
+                continue
             for b in bboxes:
-                ox = min(b["x_max"], prime_tower_bbox["x_max"]) - max(b["x_min"], prime_tower_bbox["x_min"])
-                oy = min(b["y_max"], prime_tower_bbox["y_max"]) - max(b["y_min"], prime_tower_bbox["y_min"])
+                ox = min(b["x_max"], zone["x_max"]) - max(b["x_min"], zone["x_min"])
+                oy = min(b["y_max"], zone["y_max"]) - max(b["y_min"], zone["y_min"])
                 if ox > -min_gap_mm and oy > -min_gap_mm:
-                    errors.append(
-                        f"Object id={b['object_id']} collides with or encroaches on Prime Tower (+brim) zone "
-                        f"X=[{prime_tower_bbox['x_min']}..{prime_tower_bbox['x_max']}], "
-                        f"Y=[{prime_tower_bbox['y_min']}..{prime_tower_bbox['y_max']}] "
+                    if report is warnings and prime_tower_bbox is not None and any(
+                        f"id={b['object_id']} collides" in e for e in errors
+                    ):
+                        continue
+                    report.append(
+                        f"Object id={b['object_id']} {'collides with or encroaches on' if report is errors else 'may reach into'} "
+                        f"Prime Tower (+brim) zone X=[{zone['x_min']}..{zone['x_max']}], Y=[{zone['y_min']}..{zone['y_max']}] "
                         f"(min_gap={min_gap_mm}mm)"
+                        + ("" if report is errors else f"; that zone is the estimated tower for {tower_filaments} filaments on one layer")
                     )
 
     return {
@@ -881,6 +968,7 @@ def audit_3mf(
         "flush_multiplier": flush_val,
         "min_gap_mm": min_gap_mm,
         "prime_tower_bbox": prime_tower_bbox,
+        "prime_tower_estimate": {"filaments_per_layer": tower_filaments, "bbox": grown_tower} if grown_tower else None,
         "objects": bboxes,
         "errors": errors,
         "warnings": warnings,
@@ -1217,6 +1305,7 @@ def pack_from_manifest(
     brim_triggers: List[Dict[str, Any]] = []
 
     filaments_used: set = set()
+    layer_bands: List[Tuple[float, float, FrozenSet[int]]] = []
     default_transform = f"1 0 0 0 1 0 0 0 1 {profile.default_center[0]} {profile.default_center[1]} 0.0"
 
     next_part_id = 1
@@ -1238,6 +1327,7 @@ def pack_from_manifest(
         if not parts:
             raise ValueError(f"Object {spec.get('name', idx)!r} has no parts")
 
+        part_bands: List[Tuple[List[Tuple[float, float, float]], FrozenSet[int]]] = []
         for part in parts:
             part_id = next_part_id
             next_part_id += 1
@@ -1261,6 +1351,8 @@ def pack_from_manifest(
             else:
                 raise ValueError(f"Unsupported part mesh format {src_path.name}; use .stl or .npz")
 
+            part_slots = frozenset(int(c) + 1 for c in tri_colors) if suffix == ".npz" and tri_colors else frozenset({ext})
+            part_bands.append((verts, part_slots))
             v_off = len(merged_verts)
             merged_verts.extend(verts)
             merged_faces.extend((a + v_off, b + v_off, c + v_off) for a, b, c in faces)
@@ -1282,6 +1374,10 @@ def pack_from_manifest(
             )
 
         item_tf_str = str(spec.get("transform", default_transform))
+        for part_verts, part_slots in part_bands:
+            zs = [v[2] for v in _apply_affine_3x4(part_verts, item_tf_str)]
+            if zs:
+                layer_bands.append((min(zs), max(zs), part_slots))
         if auto_brim and merged_verts and merged_faces:
             world_verts = _apply_affine_3x4(merged_verts, item_tf_str)
             for finding in bambu_cad_preview.check_mesh_brim_triggers(
@@ -1398,8 +1494,9 @@ def pack_from_manifest(
         raise ValueError(f"filament_nozzles only applies to multi-nozzle printers; {profile.name} has one nozzle.")
 
     # Many filaments make Bambu Studio's prime tower grow; keep it on the plate unless the manifest placed it.
-    if len(filaments_used) > 1 and not {"wipe_tower_x", "wipe_tower_y"} & set(explicit_overrides):
-        tower_note = _fit_prime_tower(proj, profile, len(filaments_used))
+    busiest_layer = max_filaments_per_layer(layer_bands)
+    if busiest_layer > 1 and not {"wipe_tower_x", "wipe_tower_y"} & set(explicit_overrides):
+        tower_note = _fit_prime_tower(proj, profile, busiest_layer)
         if tower_note:
             mode_notes.append(tower_note)
 

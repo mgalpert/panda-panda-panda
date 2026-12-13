@@ -245,7 +245,7 @@ The H2C is an H2D chassis whose right nozzle swaps between up to six induction-h
 
 - The hotend rack takes 20 mm of plate: `330 x 320 mm`. The right nozzle reaches X `25-330 mm` (`325 mm` tall), the left nozzle X `0-325 mm` (`320 mm` tall). Two-nozzle plates still stay within X `25-325 mm`.
 - H2C presets: `0.08mm High Quality @BBL H2C` for HueForge, `0.24mm Standard @BBL H2C` otherwise. P2S and H2D presets in a manifest map to the H2C preset at the same layer height.
-- `pack` refuses filament types Bambu Studio will not slice on a nozzle: TPU on the left nozzle, PPS-CF and PPA-CF on the right (Vortek) nozzle. It reads each slot's type from `--ams-status`, or uses `--material` otherwise.
+- `pack` refuses filament types Bambu Studio will not slice on a nozzle: TPU on the left nozzle, PPS-CF and PPA-CF on the right (Vortek) nozzle. It reads each slot's type from `--ams-status`, or uses `--material` otherwise. Bambu's manual also recommends the left hotend for PET-CF; Bambu Studio does not enforce that, so `pack` does not either.
 - Other hotend sizes: `pack --nozzle 0.2|0.6|0.8` (or `"nozzle"` in the manifest, or `$PANDA_NOZZLE`) uses that size's official presets and template. Bambu Studio cannot mix diameters in one print, so every hotend the plate uses must be that size. HueForge needs 0.08 mm layers and runs on 0.2 or 0.4 only (the 0.6 and 0.8 mm nozzles start at 0.12 and 0.16 mm). `pack` refuses layer heights outside the nozzle's range, and `audit` reads the size from the plate.
 - Tell `pack` how many Vortek hotends you have installed with `--hotends N` (or `"hotends": N` in the manifest). Each right-nozzle filament then gets its own hotend and its swaps need almost no purge: a 4-color test plate on the right nozzle sliced to `13.8 g` and `71 min` with `--hotends 4`, against `45.8 g` and `109 min` without it. The default is one hotend, so a plate never counts on hotends you have not installed.
 
@@ -409,7 +409,8 @@ panda-panda-panda/
 │   ├── bambu_hardware.py                       # maker hardware catalog, local drawer inventory, CAD pocket specs, build suggester
 │   └── bambu_printers.py                       # printer profiles (P2S, H2D, H2C): plate, nozzle reach, presets, templates
 ├── tools/
-│   └── build_printer_template.py               # maintainer tool: regenerate a printer template from Bambu Studio presets
+│   ├── build_printer_template.py               # maintainer tool: regenerate a printer template from Bambu Studio presets
+│   └── check_with_bambu_studio.py              # maintainer tool: pack test plates and slice them with a real Bambu Studio CLI
 ├── cad_lib/                                    # Optional composable manifold3d CAD primitives (requirements-cad.txt)
 │   ├── fasteners.py                            # sacrificial-bridge counterbores, hex nut pockets, roofed horizontal holes
 │   ├── hardware.py                             # press-fit/embedded magnets, wall keyholes, Cherry MX cutouts
@@ -445,6 +446,13 @@ python3 -m pytest -v
 ```
 
 All core script tests run offline using pure Python stdlib fixtures (no printer or Bambu Studio installation required). The `cad_lib/` test suite runs automatically when `manifold3d` and the optional CAD libraries from `requirements-cad.txt` are installed.
+
+To check the printer templates against a real Bambu Studio, `tools/check_with_bambu_studio.py` packs a set of test plates (P2S, H2D, H2C, every H2C nozzle size, Vortek racks, several AMS units) and slices each one through `bambu_slice_gate.py`:
+
+```bash
+python3 tools/check_with_bambu_studio.py                                  # macOS Bambu Studio
+python3 tools/check_with_bambu_studio.py --bambu-studio /path/to/bambu-studio --only h2c
+```
 
 ## License
 
