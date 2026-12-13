@@ -176,6 +176,9 @@ def build(studio_src: Path, printer_key: str, reference_template: Path) -> Dict[
             "extruder_nozzle_count": ["1"] * n_ext,
             "extruder_nozzle_diameter": list(machine["nozzle_diameter"]),
             "extruder_nozzle_volume_type": list(machine.get("default_nozzle_volume_type") or ["Standard"] * n_ext),
+            # Global slot id of each installed hotend. Bambu Studio 2.9 finds no usable nozzle on a dual-nozzle
+            # plate when this list is empty ("No valid nozzle found. Please check nozzle count.").
+            "extruder_nozzle_slot": bambu_printers.extruder_nozzle_slots(machine.get("extruder_max_nozzle_count") or ["1"] * n_ext),
             # "<slots>#<units>" per nozzle. Assume one four-slot AMS per nozzle (the template's 8 filaments) so
             # automatic nozzle grouping has room; `pack --ams-status` replaces it with the real layout.
             "extruder_ams_count": ["1#0|4#1"] * n_ext,

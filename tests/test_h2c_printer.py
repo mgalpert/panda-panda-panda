@@ -204,3 +204,43 @@ def test_h2c_cad_preview_uses_the_h2c_build_volume(tmp_path: Path) -> None:
     assert rules(inspect((310.0, 310.0, 10.0), "h2c")) == [("build_volume", "warn")]
     # 330 x 321 mm prints nowhere on the H2C.
     assert rules(inspect((330.0, 321.0, 10.0), "h2c")) == [("build_volume", "fail")]
+
+
+# --- Bambu Studio nozzle slots (verified against the Bambu Studio 2.9.2.62 CLI) ---
+
+
+@pytest.mark.parametrize("key", ["h2d", "h2c"])
+def test_dual_nozzle_templates_declare_consistent_nozzle_slots(key: str) -> None:
+    # With extruder_nozzle_slot empty, Bambu Studio 2.9 refuses to slice: "No valid nozzle found".
+    tpl = json.loads(bambu_printers.template_path(bambu_printers.get_printer(key)).read_text(encoding="utf-8"))
+    total = sum(int(c) for c in tpl["extruder_nozzle_count"])
+    assert total == len(tpl["extruder_nozzle_slot"]) == len(tpl["extruder_nozzle_diameter"]) == len(tpl["extruder_nozzle_volume_type"])
+    assert tpl["extruder_nozzle_slot"] == ["0", "1"]
+
+
+def test_extruder_nozzle_slots_count_across_racks() -> None:
+    assert bambu_printers.extruder_nozzle_slots(["1", "1"]) == ["0", "1"]
+    assert bambu_printers.extruder_nozzle_slots(["1", "6"]) == ["0", "1"]
+    assert bambu_printers.extruder_nozzle_slots([6, 1]) == ["0", "6"]
+
+
+def test_h2c_pack_declares_the_vortek_rack(tmp_path: Path) -> None:
+    out = tmp_path / "rack.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 2, 3, 4]), out, printer="h2c", filament_nozzles="R,R,R,R", hotends=4)
+    assert res["hotends"] == {"left": 1, "right": 4}
+    proj = _project(out)
+    assert proj["extruder_nozzle_count"] == ["1", "4"]
+    assert proj["extruder_nozzle_slot"] == ["0", "1", "2", "3", "4"]
+    assert proj["extruder_nozzle_diameter"] == ["0.4"] * 5 and proj["extruder_nozzle_volume_type"] == ["Standard"] * 5
+    assert bambu_3mf_pack.audit_3mf(out)["verdict"] == "PROCEED"
+
+    # Manifest key works too; default leaves the template's one hotend per nozzle.
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1], hotends=6), tmp_path / "m.3mf", printer="h2c")
+    assert res["hotends"] == {"left": 1, "right": 6}
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "d.3mf", printer="h2c")
+    assert res["hotends"] == {} and _project(tmp_path / "d.3mf")["extruder_nozzle_count"] == ["1", "1"]
+
+    with pytest.raises(ValueError, match="holds 1-6 hotends, not 7"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "x.3mf", printer="h2c", hotends=7)
+    with pytest.raises(ValueError, match="has fixed hotends"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "y.3mf", printer="h2d", hotends=2)

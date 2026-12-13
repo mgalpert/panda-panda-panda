@@ -205,8 +205,8 @@ The scripts default to the P2S. Pick another printer with `--printer`, a `"print
 | Printer | Key | Plate | Nozzles | Filament slots | Status |
 |---|---|---|---|---|---|
 | Bambu Lab P2S | `p2s` (default) | `256 x 256 x 256 mm` | 1 | 4 | Print-tested |
-| Bambu Lab H2D | `h2d` | `350 x 320 x 325 mm` | 2 | 8 (two AMS units) | Unit-tested; not yet verified on a physical H2D |
-| Bambu Lab H2C | `h2c` | `330 x 320 x 325 mm` | 2 (right nozzle swaps between up to 6 Vortek hotends) | 8 (two AMS units) | Unit-tested; not yet verified on a physical H2C |
+| Bambu Lab H2D | `h2d` | `350 x 320 x 325 mm` | 2 | 8 (two AMS units) | Unit-tested and sliced with the Bambu Studio 2.9.2.62 CLI; not yet printed on a physical H2D |
+| Bambu Lab H2C | `h2c` | `330 x 320 x 325 mm` | 2 (right nozzle swaps between up to 6 Vortek hotends) | 8 (two AMS units) | Unit-tested and sliced with the Bambu Studio 2.9.2.62 CLI; not yet printed on a physical H2C |
 
 ### Bambu Lab H2D (dual nozzle)
 
@@ -244,7 +244,7 @@ The H2C is an H2D chassis whose right nozzle swaps between up to six induction-h
 - The hotend rack takes 20 mm of plate: `330 x 320 mm`. The right nozzle reaches X `25-330 mm` (`325 mm` tall), the left nozzle X `0-325 mm` (`320 mm` tall). Two-nozzle plates still stay within X `25-325 mm`.
 - H2C presets: `0.08mm High Quality @BBL H2C` for HueForge, `0.24mm Standard @BBL H2C` otherwise. P2S and H2D presets in a manifest map to the H2C preset at the same layer height.
 - `pack` refuses filament types Bambu Studio will not slice on a nozzle: TPU on the left nozzle, PPS-CF and PPA-CF on the right (Vortek) nozzle. It reads each slot's type from `--ams-status`, or uses `--material` otherwise.
-- The template declares one hotend per nozzle, so the CLI slice's purge and time estimates are an upper bound. Bambu Studio picks up the real Vortek rack from the connected printer before sending, and filaments on the right nozzle that each get their own hotend need almost no purge.
+- Tell `pack` how many Vortek hotends you have installed with `--hotends N` (or `"hotends": N` in the manifest). Each right-nozzle filament then gets its own hotend and its swaps need almost no purge: a 4-color test plate on the right nozzle sliced to `13.8 g` and `71 min` with `--hotends 4`, against `45.8 g` and `109 min` without it. The default is one hotend, so a plate never counts on hotends you have not installed.
 
 The H2C project template (`data/bambu_h2c_project_settings_template.json`) is generated the same way from the `Bambu Lab H2C 0.4 nozzle` presets in Bambu Studio `v02.09.02.62`.
 

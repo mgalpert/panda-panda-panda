@@ -769,6 +769,28 @@ def audit_3mf(
     }
 
 
+def _apply_hotend_rack(proj: Dict[str, Any], profile: bambu_printers.PrinterProfile, hotends: Any) -> Dict[str, int]:
+    """Declare the installed hotends of a hotend-changing nozzle (H2C Vortek) in Bambu Studio's per-slot keys."""
+    racks = [n for n in profile.nozzles if n.hotend_slots > 1]
+    if hotends is None or str(hotends).strip() == "":
+        return {}
+    if not racks:
+        raise ValueError(f"hotends only applies to printers with a hotend changer; {profile.name} has fixed hotends.")
+    count = int(hotends)
+    rack = racks[0]
+    if not 1 <= count <= rack.hotend_slots:
+        raise ValueError(f"{profile.name} {rack.label} nozzle holds 1-{rack.hotend_slots} hotends, not {count}.")
+    counts = [count if n is rack else 1 for n in profile.nozzles]
+    starts = [int(s) for s in bambu_printers.extruder_nozzle_slots([n.hotend_slots for n in profile.nozzles])]
+    diameter = str((proj.get("nozzle_diameter") or ["0.4"])[0])
+    volume = str((proj.get("extruder_nozzle_volume_type") or ["Standard"])[0])
+    proj["extruder_nozzle_count"] = [str(c) for c in counts]
+    proj["extruder_nozzle_slot"] = [str(start + k) for start, c in zip(starts, counts) for k in range(c)]
+    proj["extruder_nozzle_diameter"] = [diameter] * sum(counts)
+    proj["extruder_nozzle_volume_type"] = [volume] * sum(counts)
+    return {n.label: c for n, c in zip(profile.nozzles, counts)}
+
+
 def _check_nozzle_materials(
     profile: bambu_printers.PrinterProfile,
     nozzle_map: Mapping[int, int],
@@ -899,6 +921,7 @@ def pack_from_manifest(
     printer: Optional[str] = None,
     filament_nozzles: Any = None,
     ams_status: Optional[Mapping[str, Any]] = None,
+    hotends: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build a complete Bambu Studio .3mf archive from a JSON plate manifest."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1149,7 +1172,12 @@ def pack_from_manifest(
                 mode_notes.append(
                     "filament colors and flush volumes set from live AMS slots " + ", ".join(str(c) for c in colors_synced)
                 )
-    elif filament_nozzles or manifest.get("filament_nozzles"):
+    hotend_report = _apply_hotend_rack(proj, profile, hotends if hotends is not None else manifest.get("hotends"))
+    if hotend_report:
+        mode_notes.append(
+            f"{profile.name} hotend rack: " + ", ".join(f"{label} nozzle {count}" for label, count in hotend_report.items())
+        )
+    if not profile.is_multi_nozzle and (filament_nozzles or manifest.get("filament_nozzles")):
         raise ValueError(f"filament_nozzles only applies to multi-nozzle printers; {profile.name} has one nozzle.")
 
     # Geometry-driven auto-brim escalation unless caller explicitly set brim overrides
@@ -1266,6 +1294,7 @@ def pack_from_manifest(
         "filaments_used": sorted(filaments_used),
         "filament_map_mode": filament_map_mode if profile.is_multi_nozzle else None,
         "filament_nozzles": nozzle_report,
+        "hotends": hotend_report,
         "filament_colors_synced": colors_synced,
         "mode": resolved_mode,
         "material": resolved_material,
@@ -1308,6 +1337,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_pack.add_argument("--template-3mf", default=None, help="Optional reference .3mf to source project_settings.config.")
     p_pack.add_argument("--template-json", default=None, help="Optional JSON template overriding the bundled printer template.")
     p_pack.add_argument("--printer", choices=printer_keys, default=None, help="Target printer (default: manifest 'printer', then $PANDA_PRINTER, then p2s).")
+    p_pack.add_argument(
+        "--hotends",
+        type=int,
+        default=None,
+        help="H2C: Vortek hotends installed on the right nozzle (1-6). Each right-nozzle filament can get its own "
+        "hotend, so swaps between them need almost no purge. Default 1 (every swap purges, as on an H2D).",
+    )
     p_pack.add_argument("--filament-nozzles", default=None, help="Dual-nozzle printers: nozzle per filament slot, e.g. 'R,R,L,L' or '1:right,5:left'.")
     p_pack.add_argument("--ams-status", default=None, help="Dual-nozzle printers: saved `bambu_preflight.py status` JSON; pins each filament to the nozzle its AMS feeds and uses the loaded spool colors.")
     p_pack.add_argument("--mode", choices=("art", "functional", "hueforge"), default=None, help="Preset optimization mode (default art or manifest mode).")
@@ -1346,6 +1382,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 printer=args.printer,
                 filament_nozzles=args.filament_nozzles,
                 ams_status=_load_ams_status(args.ams_status),
+                hotends=args.hotends,
             )
             print(json.dumps(res, indent=2))
             return 0

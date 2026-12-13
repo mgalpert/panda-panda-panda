@@ -233,6 +233,15 @@ def nozzle_for(printer: PrinterProfile, ref: Any) -> Nozzle:
     raise ValueError(f"Unknown nozzle {ref!r} for {printer.name}; expected one of: {choices}")
 
 
+def extruder_nozzle_slots(max_counts: Sequence[Any]) -> List[str]:
+    """First global slot id of each extruder: Bambu Studio numbers hotend slots across extruders (H2C: 0 | 1-6)."""
+    starts, base = [], 0
+    for count in max_counts:
+        starts.append(str(base))
+        base += max(1, int(count or 1))
+    return starts
+
+
 def unprintable_on(nozzle: Nozzle, material: Any) -> bool:
     """True when Bambu Studio refuses this filament type on this nozzle ('TPU' also covers 'TPU-AMS')."""
     text = str(material or "").strip().upper()
