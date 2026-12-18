@@ -575,8 +575,8 @@ def _extract_prime_tower_bbox(
 def _fit_prime_tower(proj: Dict[str, Any], printer: bambu_printers.PrinterProfile, filaments: int) -> Optional[str]:
     """Pull the prime tower back onto the plate when the tower for this many filaments would overhang it."""
     box = _extract_prime_tower_bbox(proj, printer, filaments)
-    if box is None:
-        return None
+    if box is None or box == _extract_prime_tower_bbox(proj, printer):
+        return None  # the tower does not grow past the footprint the template already plans for
     bed_x, bed_y, _ = printer.bed_mm
     margin = 2.0
     shift_x = min(0.0, bed_x - margin - box["x_max"])
@@ -1050,26 +1050,51 @@ def _check_layer_height(proj: Mapping[str, Any], profile: bambu_printers.Printer
             )
 
 
-def _apply_hotend_rack(proj: Dict[str, Any], profile: bambu_printers.PrinterProfile, hotends: Any) -> Dict[str, int]:
+def parse_hotends(spec: Any) -> List[str]:
+    """'3' -> 3 x Standard; '2+1hf' or '2std+1hf' -> Standard, Standard, High Flow (Bambu Studio's flow names)."""
+    text = str(spec).strip().lower().replace(" ", "")
+    flows: List[str] = []
+    for part in [p for p in text.split("+") if p]:
+        match = re.fullmatch(r"(\d+)(std|standard|hf|highflow)?", part)
+        if not match:
+            raise ValueError(f"Cannot read hotends {spec!r}; use a count (3) or counts by flow type (2+1hf).")
+        flow = "High Flow" if match.group(2) in ("hf", "highflow") else "Standard"
+        flows += [flow] * int(match.group(1))
+    if not flows:
+        raise ValueError(f"Cannot read hotends {spec!r}; use a count (3) or counts by flow type (2+1hf).")
+    return flows
+
+
+def _apply_hotend_rack(proj: Dict[str, Any], profile: bambu_printers.PrinterProfile, hotends: Any) -> Dict[str, Any]:
     """Declare the installed hotends of a hotend-changing nozzle (H2C Vortek) in Bambu Studio's per-slot keys."""
     racks = [n for n in profile.nozzles if n.hotend_slots > 1]
     if hotends is None or str(hotends).strip() == "":
         return {}
     if not racks:
         raise ValueError(f"hotends only applies to printers with a hotend changer; {profile.name} has fixed hotends.")
-    count = int(hotends)
     rack = racks[0]
+    rack_flows = parse_hotends(hotends)
+    count = len(rack_flows)
     if not 1 <= count <= rack.hotend_slots:
         raise ValueError(f"{profile.name} {rack.label} nozzle holds 1-{rack.hotend_slots} hotends, not {count}.")
-    counts = [count if n is rack else 1 for n in profile.nozzles]
-    starts = [int(s) for s in bambu_printers.extruder_nozzle_slots([n.hotend_slots for n in profile.nozzles])]
     diameter = str((proj.get("nozzle_diameter") or ["0.4"])[0])
-    volume = str((proj.get("extruder_nozzle_volume_type") or ["Standard"])[0])
+    template_flows = list(proj.get("extruder_nozzle_volume_type") or ["Standard"] * len(profile.nozzles))
+    flows_by_nozzle: List[List[str]] = []
+    for i, n in enumerate(profile.nozzles):
+        own = template_flows[i] if i < len(template_flows) else "Standard"
+        flows_by_nozzle.append(rack_flows if n is rack else [own])
+    counts = [len(f) for f in flows_by_nozzle]
+    starts = [int(s) for s in bambu_printers.extruder_nozzle_slots([n.hotend_slots for n in profile.nozzles])]
     proj["extruder_nozzle_count"] = [str(c) for c in counts]
     proj["extruder_nozzle_slot"] = [str(start + k) for start, c in zip(starts, counts) for k in range(c)]
     proj["extruder_nozzle_diameter"] = [diameter] * sum(counts)
-    proj["extruder_nozzle_volume_type"] = [volume] * sum(counts)
-    return {n.label: c for n, c in zip(profile.nozzles, counts)}
+    proj["extruder_nozzle_volume_type"] = [flow for flows in flows_by_nozzle for flow in flows]
+    # An extruder with both flow types is "Hybrid" (NozzleVolumeType nvtHybrid in Bambu Studio).
+    proj["nozzle_volume_type"] = [flows[0] if len(set(flows)) == 1 else "Hybrid" for flows in flows_by_nozzle]
+    report: Dict[str, Any] = {n.label: c for n, c in zip(profile.nozzles, counts)}
+    if "High Flow" in rack_flows:
+        report[f"{rack.label}_flow"] = {"Standard": rack_flows.count("Standard"), "High Flow": rack_flows.count("High Flow")}
+    return report
 
 
 def _check_nozzle_materials(
@@ -1488,7 +1513,9 @@ def pack_from_manifest(
     hotend_report = _apply_hotend_rack(proj, profile, hotends if hotends is not None else manifest.get("hotends"))
     if hotend_report:
         mode_notes.append(
-            f"{profile.name} hotend rack: " + ", ".join(f"{label} nozzle {count}" for label, count in hotend_report.items())
+            f"{profile.name} hotend rack: "
+            + ", ".join(f"{label} nozzle {count}" for label, count in hotend_report.items() if not label.endswith("_flow"))
+            + "".join(f" ({v['Standard']} Standard + {v['High Flow']} High Flow)" for k, v in hotend_report.items() if k.endswith("_flow"))
         )
     if not profile.is_multi_nozzle and (filament_nozzles or manifest.get("filament_nozzles")):
         raise ValueError(f"filament_nozzles only applies to multi-nozzle printers; {profile.name} has one nozzle.")
@@ -1666,10 +1693,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_pack.add_argument(
         "--hotends",
-        type=int,
         default=None,
-        help="H2C: Vortek hotends installed on the right nozzle (1-6). Each right-nozzle filament can get its own "
-        "hotend, so swaps between them need almost no purge. Default 1 (every swap purges, as on an H2D).",
+        help="H2C: Vortek hotends of the plate's nozzle size on the right nozzle, as a count (3) or by flow type "
+        "(2+1hf = two Standard, one High Flow). Each right-nozzle filament can get its own hotend, so swaps between "
+        "them need almost no purge. Default 1 (every swap purges, as on an H2D).",
     )
     p_pack.add_argument("--filament-nozzles", default=None, help="Dual-nozzle printers: nozzle per filament slot, e.g. 'R,R,L,L' or '1:right,5:left'.")
     p_pack.add_argument("--ams-status", default=None, help="Dual-nozzle printers: saved `bambu_preflight.py status` JSON; pins each filament to the nozzle its AMS feeds and uses the loaded spool colors.")

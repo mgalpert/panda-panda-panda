@@ -530,3 +530,91 @@ def test_prime_tower_follows_the_busiest_layer_not_the_filament_count(tmp_path: 
 
     assert bambu_3mf_pack.max_filaments_per_layer([(0, 1, frozenset({1})), (1, 2, frozenset({2})), (0, 2, frozenset({3}))]) == 2
     assert bambu_3mf_pack.max_filaments_per_layer([]) == 0
+
+
+# --- external spools and mixed-flow Vortek racks (verified against msg's H2C: AMS A + B right, Ext-L left) ---
+
+
+def _h2c_status_with_external_spool() -> Dict[str, Any]:
+    from test_h2d_printer import _tray
+
+    raw = {
+        "state": "FINISH",
+        "printer": {"model": "O1C2"},
+        "ams": {
+            "ams": {
+                "ams": [
+                    {"id": "0", "info": "2003", "tray": [_tray(i) for i in range(4)]},
+                    {"id": "1", "info": "2003", "tray": [_tray(0, color="FFFFFFFF"), {"id": "1"}, _tray(2, color="101010FF"), {"id": "3"}]},
+                ],
+                "tray_exist_bits": "5f",
+                "tray_is_bbl_bits": "5f",
+            },
+            # `bambu-pp-cli printer status` passes the MQTT vir_slot list through under `ams`.
+            "vir_slot": [
+                {"id": "255", "tray_type": "", "tray_color": "00000000", "remain": -1},
+                {"id": "254", "tray_type": "PLA", "tray_color": "D4E86AFF", "remain": -1, "tray_weight": "0"},
+            ],
+        },
+    }
+    return bambu_preflight.normalize_printer_status(raw)
+
+
+def test_external_spools_become_slots_after_the_ams() -> None:
+    status = _h2c_status_with_external_spool()
+    slots = {s["slot"]: s for s in status["ams_slots"]}
+    assert sorted(slots) == list(range(1, 11))
+    ext_l, ext_r = slots[9], slots[10]
+    assert (ext_l["label"], ext_l["nozzle"], ext_l["extruder"], ext_l["ams_type"]) == ("Ext-L", "left", LEFT, "external")
+    assert ext_l["present"] and ext_l["hex"] == "#D4E86A" and ext_l["type"] == "PLA" and ext_l["remain_unknown"]
+    assert not ext_l["needs_manual_assignment"]
+    assert (ext_r["label"], ext_r["nozzle"], ext_r["present"]) == ("Ext-R", "right", False)
+    # extruder_ams_count still counts AMS units only.
+    assert bambu_3mf_pack._ams_counts_from_status(status, bambu_printers.get_printer("h2c")) == ["1#0|4#0", "1#0|4#2"]
+
+    # Single-nozzle printers report one external spool as vt_tray; it follows the AMS slots.
+    from test_h2d_printer import _tray
+
+    p2s = bambu_preflight.normalize_printer_status(
+        {"printer": {"model": "N7"}, "ams": {"ams": {"ams": [{"id": "0", "info": "1001", "tray": [_tray(i) for i in range(4)]}]},
+                                              "vt_tray": {"id": "254", "tray_type": "PETG", "tray_color": "FF0000FF"}}},
+        printer="p2s",
+    )
+    ext = p2s["ams_slots"][-1]
+    assert (ext["slot"], ext["label"], ext["nozzle"], ext["type"]) == (5, "Ext", "main", "PETG")
+
+
+def test_pack_pins_the_external_spool_from_status_and_runway_covers_it(tmp_path: Path) -> None:
+    status = _h2c_status_with_external_spool()
+    out = tmp_path / "ext.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [3, 5, 9]), out, printer="h2c", ams_status=status, hotends="2+1hf")
+    assert res["filament_nozzles"] == {"3": "right", "5": "right", "9": "left"}
+    proj = _project(out)
+    assert proj["filament_colour"][8] == "#D4E86A"
+    assert bambu_3mf_pack.audit_3mf(out)["verdict"] == "PROCEED"
+
+    runway = bambu_preflight.evaluate_runway({3: 1.0, 5: 1.0, 9: 1.0}, status, filament_nozzles={3: RIGHT, 5: RIGHT, 9: LEFT})
+    by_slot = {c["slot"]: c["status"] for c in runway["checks"]}
+    assert by_slot == {3: "OK", 5: "OK", 9: "UNKNOWN_RUNWAY"}  # an external spool reports no weight: check it by hand
+    assert not runway["blockers"]
+    # Filament 9 sliced for the right nozzle while Ext-L feeds the left one: blocked.
+    wrong = bambu_preflight.evaluate_runway({9: 1.0}, status, filament_nozzles={9: RIGHT})
+    assert any("Ext-L" in b and "left" in b for b in wrong["blockers"])
+
+
+def test_hotends_by_flow_type(tmp_path: Path) -> None:
+    assert bambu_3mf_pack.parse_hotends("3") == ["Standard"] * 3
+    assert bambu_3mf_pack.parse_hotends("2+1hf") == ["Standard", "Standard", "High Flow"]
+    assert bambu_3mf_pack.parse_hotends("1std + 2HF") == ["Standard", "High Flow", "High Flow"]
+    with pytest.raises(ValueError, match="Cannot read hotends"):
+        bambu_3mf_pack.parse_hotends("lots")
+
+    out = tmp_path / "mixed.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 2]), out, printer="h2c", filament_nozzles="R,R", hotends="2+1hf")
+    assert res["hotends"] == {"left": 1, "right": 3, "right_flow": {"Standard": 2, "High Flow": 1}}
+    proj = _project(out)
+    assert proj["extruder_nozzle_volume_type"] == ["Standard", "Standard", "Standard", "High Flow"]
+    assert proj["nozzle_volume_type"] == ["Standard", "Hybrid"]
+    assert proj["extruder_nozzle_slot"] == ["0", "1", "2", "3"]
+    with pytest.raises(ValueError, match="holds 1-6 hotends, not 7"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "x.3mf", printer="h2c", hotends="4+3hf")
